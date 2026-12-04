@@ -111,12 +111,17 @@ node record.mjs whoami [--no-login] [--no-open] [--json]
 node record.mjs logout [--json]
 node record.mjs targets list [--only-open] [--target-type all|schedule_milestone|practice_milestone] [--no-login] [--no-open] [--json]
 node record.mjs upload (--target <json> | [--target-type schedule_milestone|practice_milestone] --milestone-id <uuid> [--schedule-id <uuid>] [--snapshot-id <uuid>] [--practice-checklist-id <uuid>] [--practice-task-id <uuid>]) --session-id <id> --transcript <path.md> [--attachment <path> ...] [--resource '{"localPath":"...","sourcePath":"..."}' ...] [--idempotency-key <key>] [--timeout-ms <ms>] [--yes] [--json]
+node record.mjs draft show (--target <json> | [--target-type schedule_milestone|practice_milestone] --milestone-id <uuid> [--schedule-id <uuid>] [--snapshot-id <uuid>] [--practice-checklist-id <uuid>] [--practice-task-id <uuid>]) --session-id <id> [--no-login] [--no-open] [--timeout-ms <ms>] [--json]
+node record.mjs draft discard (--target <json> | [--target-type schedule_milestone|practice_milestone] --milestone-id <uuid> [--schedule-id <uuid>] [--snapshot-id <uuid>] [--practice-checklist-id <uuid>] [--practice-task-id <uuid>]) --session-id <id> [--no-login] [--no-open] [--timeout-ms <ms>] [--json]
 
 说明：
 - 凭据按角色独立存放于 ~/.config/innerfire-auth-cli/projects/xai-student-process/session.json (0600)
 - 回环监听仅绑定 127.0.0.1:0/callback（正则 ^http://127\\.0\\.0\\.1:\\d+/callback$），绝不打印裸 Token
-- upload 默认仅做草稿上传与预览；仅当显式传入 --yes 时才执行 POST /v1/student/process-records/commits（生成 .md v1）
-- 严禁绑定任何 submissionId / course_report / 父日程 / 整个实践清单，绝不改写本地 .md 文件
+- 同 (userId, milestoneId, sessionId) 再次 upload 将直接覆盖未提交草稿（未提交前不影响已发布正式版）；同一本地 sessionId 切换不同里程碑按 (userId, milestoneId, sessionId) 独立留档互不干扰
+- 双维度预检：.md 内容未变（precheck.transcriptMatched === true）时跳过 .md 字节重传（JSON reuseLatestTranscriptSha256 模式，遇 409 hash mismatch 自动回退 multipart 原样上传）；仅附件变化时不升 .md 版本号，均无变化时 --yes 提交短路返回 unchanged=true
+- upload 默认仅做草稿上传与对比预览；仅当显式传入 --yes 时才执行 POST /v1/student/process-records/commits
+- draft show / draft discard 用于中断恢复查看与主动放弃未提交草稿（放弃草稿绝不影响已发布正式 .md 与资源映射）
+- 严禁绑定任何 submissionId / course_report / 父日程 / 整个实践清单，严禁提交局部文本 delta，绝不改写本地 .md 文件
 `
 
 function isForbiddenSubmissionFlagName(rawKey) {
@@ -250,6 +255,11 @@ export function parseArgs(argv = []) {
   if (command === 'targets') {
     if (sub === 'list') return { command: 'targets-list', ...parseFlags(rest) }
     throw fail(`未知 targets 子命令 ${sub || ''}`.trim(), 'invalid_input')
+  }
+  if (command === 'draft') {
+    if (sub === 'show') return { command: 'draft-show', ...parseFlags(rest) }
+    if (sub === 'discard') return { command: 'draft-discard', ...parseFlags(rest) }
+    throw fail(`未知 draft 子命令 ${sub || ''}`.trim(), 'invalid_input')
   }
   if (command === 'upload') return { command: 'upload', ...parseFlags(argv.slice(1)) }
   throw fail(`未知命令 ${command || ''}`.trim(), 'invalid_input')
@@ -644,7 +654,8 @@ function flattenTargetsCatalog(data) {
   return entries
 }
 
-function resolveAuthoritativeTarget(catalogData, selector) {
+function resolveAuthoritativeTarget(catalogData, selector, options = {}) {
+  const action = options.action === 'read' ? 'read' : 'write'
   const allEntries = flattenTargetsCatalog(catalogData)
   const matches = allEntries.filter((entry) => {
     if (selector.targetType && entry.targetType !== selector.targetType) return false
@@ -658,7 +669,7 @@ function resolveAuthoritativeTarget(catalogData, selector) {
 
   if (matches.length === 0) {
     throw fail(
-      '未在开放学习目标中找到匹配的里程碑，请先运行 targets list 核对具体目标与开放状态',
+      '未在目标目录中找到匹配的里程碑，请先运行 targets list 核对具体目标与开放状态',
       'PROCESS_RECORD_TARGET_NOT_FOUND',
     )
   }
@@ -671,21 +682,31 @@ function resolveAuthoritativeTarget(catalogData, selector) {
   }
 
   const matched = matches[0]
+  if (action === 'read') {
+    if (!matched.allowedActions.includes('read')) {
+      throw fail(
+        '当前目标里程碑缺少 read 权限，禁止查看草稿',
+        'PROCESS_RECORD_TARGET_CLOSED',
+      )
+    }
+    return matched
+  }
+
   if (matched.derivedStatus !== 'learning') {
     throw fail(
-      `目标里程碑所属日程/实践状态为 "${matched.derivedStatus}"（仅允许 learning 状态上传）`,
+      `目标里程碑所属日程/实践状态为 "${matched.derivedStatus}"（仅允许 learning 状态写入）`,
       'PROCESS_RECORD_TARGET_CLOSED',
     )
   }
   if (!matched.isOpen || !matched.chapterOpen || !matched.milestoneOpen || !matched.taskOpen) {
     throw fail(
-      '目标里程碑当前未开放（isOpen !== true），禁止上传过程记录',
+      '目标里程碑当前未开放（isOpen !== true），禁止写入过程记录',
       'PROCESS_RECORD_TARGET_CLOSED',
     )
   }
   if (!matched.allowedActions.includes('write')) {
     throw fail(
-      '当前目标里程碑缺少 write 权限，禁止上传过程记录',
+      '当前目标里程碑缺少 write 权限，禁止写入过程记录',
       'PROCESS_RECORD_TARGET_CLOSED',
     )
   }
@@ -936,6 +957,245 @@ function isRetryableCommitError(error) {
   )
 }
 
+function buildSessionScopeInfo(target, sessionId) {
+  return {
+    milestoneId: target.milestoneId,
+    sessionId,
+    isolationKey: `(userId, ${target.milestoneId}, ${sessionId})`,
+    note: `同里程碑下再次上传将直接覆盖续传；同一 sessionId 切换至其他里程碑时按 (userId, milestoneId, sessionId) 独立留档，互不干扰。`,
+  }
+}
+
+function assertNoUploadOnlyFlags(args, subcommand) {
+  if (
+    args.transcriptPath !== undefined
+    || args.attachments.length > 0
+    || args.resources.length > 0
+    || args.yes
+    || args.idempotencyKey !== undefined
+    || args.onlyOpen !== undefined
+  ) {
+    throw fail(
+      `${subcommand} 仅接受目标里程碑参数、--session-id、--no-login、--no-open、--timeout-ms 与 --json`,
+      'invalid_input',
+    )
+  }
+}
+
+function isDraftNotFoundError(error) {
+  return error?.code === 'PROCESS_RECORD_DRAFT_NOT_FOUND'
+    || (error?.details?.status === 404 && error?.details?.serverCode === 'PROCESS_RECORD_DRAFT_NOT_FOUND')
+}
+
+function isTranscriptHashMismatchError(error) {
+  return error?.code === 'PROCESS_RECORD_TRANSCRIPT_HASH_MISMATCH'
+    || error?.details?.serverCode === 'PROCESS_RECORD_TRANSCRIPT_HASH_MISMATCH'
+}
+
+function toMilestoneSummary(matched) {
+  return {
+    milestoneId: matched.milestoneId,
+    milestoneName: matched.milestoneName,
+    derivedStatus: matched.derivedStatus,
+    isOpen: matched.isOpen,
+    allowedActions: matched.allowedActions,
+  }
+}
+
+async function fetchAuthoritativeTarget(args, selector, options = {}) {
+  const targetListQuery = new URLSearchParams({
+    onlyOpen: 'false',
+    targetType: selector.targetType || 'all',
+  })
+  const targetsRes = await executeRequest({
+    ...args,
+    method: 'GET',
+    path: `/v1/student/process-records/targets?${targetListQuery.toString()}`,
+    autoLogin: !args.noLogin,
+    requestTimeoutMs: options.requestTimeoutMs,
+  })
+  const matched = resolveAuthoritativeTarget(targetsRes.data, selector, { action: options.action })
+  return {
+    matched,
+    target: matched.target,
+    config: targetsRes.config,
+  }
+}
+
+async function fetchDraftDetail(args, target, sessionId, requestTimeoutMs, options = {}) {
+  const query = new URLSearchParams({
+    target: JSON.stringify(target),
+    sessionId,
+  })
+  try {
+    const res = await executeRequest({
+      ...args,
+      method: 'GET',
+      path: `/v1/student/process-records/drafts?${query.toString()}`,
+      autoLogin: !args.noLogin,
+      requestTimeoutMs,
+    })
+    const data = res.data || {}
+    if (
+      typeof data.draftId !== 'string'
+      || !data.draftId
+      || !Number.isSafeInteger(data.draftRevision)
+      || data.draftRevision < 1
+      || typeof data.draftTranscriptSha256 !== 'string'
+      || !data.preview
+      || !data.diffSummary
+    ) {
+      throw fail('服务端草稿详情响应格式无效', 'protocol')
+    }
+    return data
+  }
+  catch (error) {
+    if (
+      options.ignoreMissingEndpoint
+      && error?.details?.status === 404
+      && error?.details?.serverCode === 'NOT_FOUND'
+    ) {
+      return null
+    }
+    if (isDraftNotFoundError(error)) {
+      throw fail(
+        `当前目标里程碑与会话 "${sessionId}" 不存在活跃草稿（已发布的正式 .md 与资源映射不受影响）`,
+        'PROCESS_RECORD_DRAFT_NOT_FOUND',
+        error.details,
+      )
+    }
+    throw error
+  }
+}
+
+async function upsertDraftMultipart(args, target, sessionId, draftResources, transcript, requestTimeoutMs) {
+  return executeRequest({
+    ...args,
+    method: 'PUT',
+    path: '/v1/student/process-records/drafts',
+    body: () => {
+      const draftForm = new FormData()
+      draftForm.append('metadata', JSON.stringify({
+        target,
+        sessionId,
+        resources: draftResources,
+      }))
+      draftForm.append('file', new Blob([transcript.bytes], { type: 'text/markdown' }), transcript.fileName)
+      return draftForm
+    },
+    autoLogin: !args.noLogin,
+    requestTimeoutMs,
+  })
+}
+
+async function upsertDraftReuseJson(args, target, sessionId, transcriptSha256, draftResources, requestTimeoutMs) {
+  return executeRequest({
+    ...args,
+    method: 'PUT',
+    path: '/v1/student/process-records/drafts',
+    headers: {
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({
+      target,
+      sessionId,
+      reuseLatestTranscriptSha256: transcriptSha256,
+      resources: draftResources,
+    }),
+    autoLogin: !args.noLogin,
+    requestTimeoutMs,
+  })
+}
+
+async function cmdDraftShow(args) {
+  assertNoUploadOnlyFlags(args, 'draft show')
+  const selector = parseUploadTargetSelector(args)
+  const sessionId = validateSessionId(args.sessionId)
+  const requestTimeoutMs = resolveRequestTimeoutMs(args)
+
+  const { matched, target } = await fetchAuthoritativeTarget(args, selector, {
+    action: 'read',
+    requestTimeoutMs,
+  })
+  const data = await fetchDraftDetail(args, target, sessionId, requestTimeoutMs)
+
+  return {
+    mode: 'draft_show',
+    found: true,
+    target,
+    milestone: toMilestoneSummary(matched),
+    sessionId: data.sessionId || sessionId,
+    sessionIdRef: data.sessionIdRef,
+    lifecycleState: data.lifecycleState,
+    draftId: data.draftId,
+    draftRevision: data.draftRevision,
+    draftTranscriptMode: data.draftTranscriptMode,
+    draftTranscriptSha256: data.draftTranscriptSha256,
+    draftTranscriptByteLength: data.draftTranscriptByteLength,
+    expiresAt: data.expiresAt,
+    preview: data.preview,
+    diffSummary: data.diffSummary,
+    sessionScope: buildSessionScopeInfo(target, sessionId),
+  }
+}
+
+async function cmdDraftDiscard(args) {
+  assertNoUploadOnlyFlags(args, 'draft discard')
+  const selector = parseUploadTargetSelector(args)
+  const sessionId = validateSessionId(args.sessionId)
+  const requestTimeoutMs = resolveRequestTimeoutMs(args)
+
+  const { matched, target } = await fetchAuthoritativeTarget(args, selector, {
+    action: 'write',
+    requestTimeoutMs,
+  })
+
+  let discardRes
+  try {
+    discardRes = await executeRequest({
+      ...args,
+      method: 'DELETE',
+      path: '/v1/student/process-records/drafts',
+      headers: {
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ target, sessionId }),
+      autoLogin: !args.noLogin,
+      requestTimeoutMs,
+    })
+  }
+  catch (error) {
+    if (isDraftNotFoundError(error)) {
+      throw fail(
+        `当前目标里程碑与会话 "${sessionId}" 不存在可放弃的活跃草稿（已发布的正式 .md 与资源映射保持无损）`,
+        'PROCESS_RECORD_DRAFT_NOT_FOUND',
+        error.details,
+      )
+    }
+    throw error
+  }
+
+  const data = discardRes.data || {}
+  if (data.discarded !== true || typeof data.draftId !== 'string' || !data.draftId) {
+    throw fail('服务端放弃草稿响应格式无效', 'protocol')
+  }
+
+  return {
+    mode: 'draft_discard',
+    discarded: true,
+    target,
+    milestone: toMilestoneSummary(matched),
+    sessionId,
+    sessionIdRef: data.sessionIdRef,
+    draftId: data.draftId,
+    draftRevision: data.draftRevision,
+    lastDraftRevision: data.lastDraftRevision,
+    formalPreserved: true,
+    note: '草稿已放弃，已发布的正式 .md 与资源映射保持完整无损。',
+    sessionScope: buildSessionScopeInfo(target, sessionId),
+  }
+}
+
 async function cmdUpload(args) {
   const selector = parseUploadTargetSelector(args)
   const sessionId = validateSessionId(args.sessionId)
@@ -978,25 +1238,19 @@ async function cmdUpload(args) {
         pending.commitBody.target,
         pending.commitBody,
         requestTimeoutMs,
+        {
+          diffSummary: pending.diffSummary ?? null,
+          transcriptUploadSkipped: Boolean(pending.transcriptUploadSkipped),
+          fallbackToMultipart: Boolean(pending.fallbackToMultipart),
+        },
       )
     }
   }
 
-  const targetListQuery = new URLSearchParams({
-    onlyOpen: 'false',
-    targetType: selector.targetType || 'all',
-  })
-  const targetsRes = await executeRequest({
-    ...args,
-    method: 'GET',
-    path: `/v1/student/process-records/targets?${targetListQuery.toString()}`,
-    autoLogin: !args.noLogin,
+  const { matched, target, config: cfg } = await fetchAuthoritativeTarget(args, selector, {
+    action: 'write',
     requestTimeoutMs,
   })
-
-  const matched = resolveAuthoritativeTarget(targetsRes.data, selector)
-  const target = matched.target
-  const cfg = targetsRes.config
   const targetFingerprint = canonicalJson(target)
 
   const precheckRes = await executeRequest({
@@ -1078,23 +1332,49 @@ async function cmdUpload(args) {
     }
   })
 
-  const draftRes = await executeRequest({
-    ...args,
-    method: 'PUT',
-    path: '/v1/student/process-records/drafts',
-    body: () => {
-      const draftForm = new FormData()
-      draftForm.append('metadata', JSON.stringify({
+  let draftRes
+  let transcriptUploadSkipped = false
+  let fallbackToMultipart = false
+
+  if (precheckData.transcriptMatched === true) {
+    try {
+      draftRes = await upsertDraftReuseJson(
+        args,
         target,
         sessionId,
-        resources: draftResources,
-      }))
-      draftForm.append('file', new Blob([transcript.bytes], { type: 'text/markdown' }), transcript.fileName)
-      return draftForm
-    },
-    autoLogin: !args.noLogin,
-    requestTimeoutMs,
-  })
+        transcript.sha256,
+        draftResources,
+        requestTimeoutMs,
+      )
+      transcriptUploadSkipped = true
+    }
+    catch (error) {
+      if (!isTranscriptHashMismatchError(error)) {
+        throw error
+      }
+      // Latest formal .md changed concurrently on server; fall back once to full intact multipart upload.
+      draftRes = await upsertDraftMultipart(
+        args,
+        target,
+        sessionId,
+        draftResources,
+        transcript,
+        requestTimeoutMs,
+      )
+      transcriptUploadSkipped = false
+      fallbackToMultipart = true
+    }
+  }
+  else {
+    draftRes = await upsertDraftMultipart(
+      args,
+      target,
+      sessionId,
+      draftResources,
+      transcript,
+      requestTimeoutMs,
+    )
+  }
 
   const draftData = draftRes.data || {}
   if (
@@ -1108,24 +1388,42 @@ async function cmdUpload(args) {
     throw fail('服务端草稿响应无效或正文 SHA-256 与本地 .md 不一致', 'protocol')
   }
 
+  const draftDetail = await fetchDraftDetail(args, target, sessionId, requestTimeoutMs, {
+    ignoreMissingEndpoint: true,
+  })
+  const diffSummary = draftDetail?.diffSummary ?? null
+
   if (!args.yes) {
+    const transcriptAction = diffSummary
+      ? (diffSummary.transcriptChanged
+          ? (diffSummary.hasPublishedBaseline ? 'new_version' : 'initial_version')
+          : 'reuse_latest_formal')
+      : (transcriptUploadSkipped ? 'reuse_latest_formal' : 'uploaded')
+    const previousVersionNo = diffSummary ? diffSummary.latestPublishedTranscriptVersionNo : null
+    const nextVersionNo = diffSummary
+      ? (diffSummary.transcriptChanged
+          ? diffSummary.latestPublishedTranscriptVersionNo + 1
+          : diffSummary.latestPublishedTranscriptVersionNo)
+      : null
+
     return {
       mode: 'preview',
       committed: false,
       target,
-      milestone: {
-        milestoneId: matched.milestoneId,
-        milestoneName: matched.milestoneName,
-        derivedStatus: matched.derivedStatus,
-        isOpen: matched.isOpen,
-        allowedActions: matched.allowedActions,
-      },
+      milestone: toMilestoneSummary(matched),
       sessionId,
+      ...(draftDetail?.lifecycleState ? { lifecycleState: draftDetail.lifecycleState } : {}),
       transcript: {
         sourcePath: transcript.sourcePath,
         fileName: transcript.fileName,
         byteLength: transcript.byteLength,
         sha256: transcript.sha256,
+        matchedLatestFormal: Boolean(precheckData.transcriptMatched),
+        uploadSkipped: transcriptUploadSkipped,
+        fallbackToMultipart,
+        action: transcriptAction,
+        previousVersionNo,
+        nextVersionNo,
       },
       deduplication: {
         inputResourceCount: args.attachments.length + args.resources.length,
@@ -1141,6 +1439,8 @@ async function cmdUpload(args) {
       draftTranscriptByteLength: draftData.draftTranscriptByteLength,
       expiresAt: draftData.expiresAt,
       preview: draftData.preview,
+      ...(diffSummary ? { diffSummary } : {}),
+      sessionScope: buildSessionScopeInfo(target, sessionId),
     }
   }
 
@@ -1160,13 +1460,24 @@ async function cmdUpload(args) {
     transcriptSha256: transcript.sha256,
     resourcesFingerprint,
     commitBody,
+    diffSummary,
+    transcriptUploadSkipped,
+    fallbackToMultipart,
     createdAt: new Date().toISOString(),
   })
 
-  return await executeCommitRequest(args, cfg, idempotencyKey, target, commitBody, requestTimeoutMs)
+  return await executeCommitRequest(
+    args,
+    cfg,
+    idempotencyKey,
+    target,
+    commitBody,
+    requestTimeoutMs,
+    { diffSummary, transcriptUploadSkipped, fallbackToMultipart },
+  )
 }
 
-async function executeCommitRequest(args, cfg, idempotencyKey, target, commitBody, requestTimeoutMs) {
+async function executeCommitRequest(args, cfg, idempotencyKey, target, commitBody, requestTimeoutMs, context = {}) {
   try {
     const commitRes = await executeRequest({
       ...args,
@@ -1181,12 +1492,40 @@ async function executeCommitRequest(args, cfg, idempotencyKey, target, commitBod
     })
     await removePendingCommit(cfg.projectDir, idempotencyKey).catch(() => {})
     const commitData = commitRes.data || {}
+    const diffSummary = context.diffSummary ?? null
+    const unchanged = commitData.unchanged === true
     return {
       mode: 'commit',
       committed: true,
       idempotencyKey,
       target,
+      transcriptUploadSkipped: Boolean(context.transcriptUploadSkipped),
+      fallbackToMultipart: Boolean(context.fallbackToMultipart),
       ...commitData,
+      ...(unchanged
+        ? {
+            unchangedNotice: '.md 与文件清单均无变化，未生成新版本',
+          }
+        : {}),
+      ...(diffSummary
+        ? {
+            diffSummary,
+            resourceChanges: unchanged
+              ? {
+                  added: [],
+                  updated: [],
+                  deactivated: [],
+                  unchangedCount: commitData.activeResourceCount ?? 0,
+                }
+              : {
+                  added: diffSummary.addedResources,
+                  updated: diffSummary.updatedResources,
+                  deactivated: diffSummary.removedResources,
+                  unchangedCount: diffSummary.unchangedResourceCount,
+                },
+          }
+        : {}),
+      sessionScope: buildSessionScopeInfo(target, commitBody.sessionId),
     }
   }
   catch (error) {
@@ -1197,6 +1536,9 @@ async function executeCommitRequest(args, cfg, idempotencyKey, target, commitBod
       }
       else {
         await removePendingCommit(cfg.projectDir, idempotencyKey).catch(() => {})
+        if (error.code === 'PROCESS_RECORD_TARGET_CLOSED' && !String(error.message || '').includes('本地文件')) {
+          error.message = `${error.message}（提交未成功，已发布正式版不受影响，全部本地 .md 与附件文件已完整保留）`
+        }
       }
     }
     throw error
@@ -1235,33 +1577,166 @@ function formatTargetsText(result) {
   return lines.join('\n')
 }
 
+function formatDiffSummaryLines(diffSummary, options = {}) {
+  const lines = []
+  if (!diffSummary) return lines
+
+  if (!diffSummary.hasPublishedBaseline) {
+    lines.push('.md 版本预测: 首次提交，将新建不可变版本 v1')
+  }
+  else if (diffSummary.transcriptChanged) {
+    lines.push(
+      `.md 版本预测: 内容已变化，将新建不可变版本 v${diffSummary.latestPublishedTranscriptVersionNo} -> v${diffSummary.latestPublishedTranscriptVersionNo + 1}`,
+    )
+  }
+  else {
+    lines.push(
+      `.md 版本预测: 复用当前正式版本 v${diffSummary.latestPublishedTranscriptVersionNo}（不重传、不升 .md 版本号）`,
+    )
+  }
+
+  if (!diffSummary.wouldCreateNewCommit) {
+    lines.push('对比结论: .md 与文件清单相对最新正式版均无变化（提交将短路返回 unchanged=true）')
+  }
+  else if (diffSummary.hasPublishedBaseline) {
+    lines.push(
+      `资源映射变更 Diff (相对正式 commitRevision=${diffSummary.latestPublishedCommitRevision}): 新增=${diffSummary.addedResources.length}, 更新=${diffSummary.updatedResources.length}, 复用不变=${diffSummary.unchangedResourceCount}, 移出=${diffSummary.removedResources.length}`,
+    )
+  }
+
+  for (const item of diffSummary.addedResources || []) {
+    const reintro = item.previousVersionNo ? `（曾于 v${item.previousVersionNo} 移出后重引入 -> v${item.nextVersionNo}）` : `（v${item.nextVersionNo}）`
+    lines.push(`  + 新增: ${item.normalizedPath} ${reintro} sha256=${item.contentSha256}, bytes=${item.fileSize}`)
+  }
+  for (const item of diffSummary.updatedResources || []) {
+    lines.push(
+      `  ~ 更新: ${item.normalizedPath} (v${item.previousVersionNo} -> v${item.nextVersionNo}) sha256=${item.contentSha256}, bytes=${item.fileSize}`,
+    )
+  }
+  if (diffSummary.unchangedResourceCount > 0) {
+    lines.push(`  = 复用不变: ${diffSummary.unchangedResourceCount} 项（不重传、保持原版本号）`)
+  }
+  for (const item of diffSummary.removedResources || []) {
+    lines.push(
+      `  - 移出: ${item.normalizedPath} (原 v${item.previousVersionNo} -> 标 isActive=false，历史行与文件保留)`,
+    )
+  }
+  if (options.includePreviewResources && Array.isArray(options.previewResources)) {
+    for (const r of options.previewResources) {
+      lines.push(`  * 映射清单: ${r.normalizedPath} (fileObjectId=${r.fileObjectId}, sha256=${r.contentSha256}, bytes=${r.fileSize})`)
+    }
+  }
+  return lines
+}
+
 function formatUploadText(result) {
   if (result.mode === 'preview') {
+    const diffSummary = result.diffSummary
     const lines = [
       `[预览模式 · 尚未提交] 里程碑: ${result.milestone?.milestoneName || result.target?.milestoneId}`,
       `target: ${JSON.stringify(result.target)}`,
       `sessionId: ${result.sessionId}`,
-      `draftId: ${result.draftId} (draftRevision=${result.draftRevision})`,
-      `.md: ${result.transcript?.byteLength} bytes, sha256=${result.transcript?.sha256}`,
+      `作用域提示: ${result.sessionScope?.note || ''}`,
+      `draftId: ${result.draftId} (draftRevision=${result.draftRevision}, draftTranscriptMode=${result.draftTranscriptMode})`,
+      `.md: ${result.transcript?.byteLength} bytes, sha256=${result.transcript?.sha256}, 跳过重传=${Boolean(result.transcript?.uploadSkipped)}${result.transcript?.fallbackToMultipart ? ' (已回退 multipart)' : ''}`,
       `附件去重: 输入=${result.deduplication?.inputResourceCount}, 映射条目=${result.deduplication?.manifestResourceCount}, 本次物理上传=${result.deduplication?.uniquePhysicalUploads}`,
     ]
+    if (diffSummary) {
+      lines.push(...formatDiffSummaryLines(diffSummary))
+    }
     for (const r of result.preview?.resources || []) {
       lines.push(`  - ${r.normalizedPath} (fileObjectId=${r.fileObjectId}, sha256=${r.contentSha256}, bytes=${r.fileSize})`)
     }
-    lines.push('确认无误后请追加 --yes 执行正式提交（生成 .md v1）。')
+    if (diffSummary && !diffSummary.wouldCreateNewCommit) {
+      lines.push('确认无误后可追加 --yes 提交（无变化将短路返回 unchanged=true，不生成新版本）。')
+    }
+    else if (diffSummary && diffSummary.hasPublishedBaseline) {
+      lines.push('确认无误后请追加 --yes 执行正式提交（更新不可变版本/资源映射）。')
+    }
+    else {
+      lines.push('确认无误后请追加 --yes 执行正式提交（生成 .md v1）。')
+    }
     return lines.join('\n')
   }
+
+  if (result.unchanged === true) {
+    const lines = [
+      `[正式提交结果 · 无变化短路] .md 与文件清单均无变化，未生成新版本 (unchanged=true)`,
+      `commitRevision=${result.commitRevision}, latestTranscriptVersionNo=v${result.latestTranscriptVersionNo}`,
+      `Idempotency-Key: ${result.idempotencyKey}`,
+      `sessionId: ${result.sessionId} (sessionIdRef=${result.sessionIdRef})`,
+      `作用域提示: ${result.sessionScope?.note || ''}`,
+      `activeResourceCount: ${result.activeResourceCount}, activeResourceTotalBytes: ${result.activeResourceTotalBytes}`,
+    ]
+    for (const r of result.resources || []) {
+      lines.push(`  - ${r.normalizedPath} (v${r.versionNo}, fileObjectId=${r.fileObjectId}, sha256=${r.contentSha256})`)
+    }
+    return lines.join('\n')
+  }
+
   const lines = [
     `[正式提交成功] commitRevision=${result.commitRevision}, latestTranscriptVersionNo=${result.latestTranscriptVersionNo}`,
     `Idempotency-Key: ${result.idempotencyKey}`,
     `sessionId: ${result.sessionId} (sessionIdRef=${result.sessionIdRef})`,
+    `作用域提示: ${result.sessionScope?.note || ''}`,
     `transcriptVersionId: ${result.transcriptVersionId}, transcriptFileObjectId: ${result.transcriptFileObjectId}`,
     `activeResourceCount: ${result.activeResourceCount}, activeResourceTotalBytes: ${result.activeResourceTotalBytes}`,
   ]
+  if (result.diffSummary) {
+    const mdStatus = !result.diffSummary.hasPublishedBaseline
+      ? `新建不可变 .md v${result.latestTranscriptVersionNo}`
+      : result.diffSummary.transcriptChanged
+        ? `不可变 .md 升版 v${result.diffSummary.latestPublishedTranscriptVersionNo} -> v${result.latestTranscriptVersionNo}`
+        : `复用 .md v${result.latestTranscriptVersionNo}（未重传、未升版）`
+    lines.push(`.md 状态: ${mdStatus}`)
+  }
+  if (result.resourceChanges) {
+    const rc = result.resourceChanges
+    lines.push(
+      `资源映射变更: 新增=${rc.added.length}, 更新=${rc.updated.length}, unchanged=${rc.unchangedCount}, deactivated=${rc.deactivated.length}`,
+    )
+    for (const item of rc.added) {
+      lines.push(`  + 新增: ${item.normalizedPath} (v${item.nextVersionNo})`)
+    }
+    for (const item of rc.updated) {
+      lines.push(`  ~ 更新: ${item.normalizedPath} (v${item.previousVersionNo} -> v${item.nextVersionNo})`)
+    }
+    for (const item of rc.deactivated) {
+      lines.push(`  - deactivated: ${item.normalizedPath} (原 v${item.previousVersionNo} -> isActive=false)`)
+    }
+  }
   for (const r of result.resources || []) {
     lines.push(`  - ${r.normalizedPath} (v${r.versionNo}, fileObjectId=${r.fileObjectId}, sha256=${r.contentSha256})`)
   }
   return lines.join('\n')
+}
+
+function formatDraftShowText(result) {
+  const lines = [
+    `[草稿恢复摘要] 里程碑: ${result.milestone?.milestoneName || result.target?.milestoneId}`,
+    `target: ${JSON.stringify(result.target)}`,
+    `sessionId: ${result.sessionId} (sessionIdRef=${result.sessionIdRef}, lifecycleState=${result.lifecycleState})`,
+    `作用域提示: ${result.sessionScope?.note || ''}`,
+    `draftId: ${result.draftId} (draftRevision=${result.draftRevision}, draftTranscriptMode=${result.draftTranscriptMode}, expiresAt=${result.expiresAt})`,
+    `.md: ${result.draftTranscriptByteLength} bytes, sha256=${result.draftTranscriptSha256}`,
+    `草稿附件: count=${result.preview?.resourceCount ?? 0}, totalBytes=${result.preview?.totalResourceBytes ?? 0}`,
+    ...formatDiffSummaryLines(result.diffSummary, {
+      includePreviewResources: true,
+      previewResources: result.preview?.resources,
+    }),
+  ]
+  return lines.join('\n')
+}
+
+function formatDraftDiscardText(result) {
+  return [
+    `[草稿已放弃] 里程碑: ${result.milestone?.milestoneName || result.target?.milestoneId}`,
+    `target: ${JSON.stringify(result.target)}`,
+    `sessionId: ${result.sessionId} (sessionIdRef=${result.sessionIdRef})`,
+    `draftId: ${result.draftId} (draftRevision=${result.draftRevision}, lastDraftRevision=${result.lastDraftRevision})`,
+    result.note,
+    `作用域提示: ${result.sessionScope?.note || ''}`,
+  ].join('\n')
 }
 
 export async function dispatch(args) {
@@ -1279,6 +1754,10 @@ export async function dispatch(args) {
       return cmdLogout(args)
     case 'targets-list':
       return cmdTargetsList(args)
+    case 'draft-show':
+      return cmdDraftShow(args)
+    case 'draft-discard':
+      return cmdDraftDiscard(args)
     case 'upload':
       return cmdUpload(args)
     default:
@@ -1300,6 +1779,12 @@ async function main() {
     else if (args.command === 'upload') {
       console.log(formatUploadText(result))
     }
+    else if (args.command === 'draft-show') {
+      console.log(formatDraftShowText(result))
+    }
+    else if (args.command === 'draft-discard') {
+      console.log(formatDraftDiscardText(result))
+    }
     else {
       console.log(JSON.stringify(result, null, 2))
     }
@@ -1309,10 +1794,12 @@ async function main() {
     const serverCode = typeof error?.details?.serverCode === 'string' && error.details.serverCode
       ? error.details.serverCode
       : undefined
+    const committedFalse = error?.committed === false
     const payload = redact({
       ok: false,
       code: error?.code || 'internal',
       ...(serverCode ? { serverCode } : {}),
+      ...(committedFalse ? { committed: false } : {}),
       error: error?.message || '未知错误',
       ...(idempotencyKey
         ? {

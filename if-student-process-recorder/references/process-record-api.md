@@ -1,4 +1,4 @@
-# 学生过程记录鉴权与接口规范（JSO-406 / JSO-407）
+# 学生过程记录鉴权与接口规范（JSO-406 / JSO-407 / JSO-408）
 
 ## 1. 存储隔离规范（对齐 `@innerfire/auth-cli`）
 
@@ -31,10 +31,22 @@
 |---|---|---|---|
 | `whoami` | `GET` | `/v1/student/auth/context` | 返回 `{ subjectId, avatar }` |
 | `targets list` | `GET` | `/v1/student/process-records/targets?onlyOpen=...&targetType=...` | `onlyOpen`: `true`/`false`；`targetType`: `all`/`schedule_milestone`/`practice_milestone`；返回 `courseSchedules` 与 `practiceChecklists` |
-| `upload` 预检 | `POST` | `/v1/student/process-records/precheck` | JSON `{ target, sessionId, transcriptSha256, attachmentSha256s }`；`sessionId` 放 Body（禁进 URL Path） |
+| `upload` 预检 | `POST` | `/v1/student/process-records/precheck` | JSON `{ target, sessionId, transcriptSha256, attachmentSha256s }`；`sessionId` 放 Body（禁进 URL Path）；返回 `sessionExists`、`transcriptMatched`、`matchedFiles`、`missingSha256s` |
 | `upload` 物理附件 | `POST` | `/v1/student/process-records/files` | `multipart/form-data`：`target` (JSON)、`sessionId` (string)、`file` (Blob + filename)；仅对 `missingSha256s` 按唯一 SHA-256 上传 1 次 |
-| `upload` 草稿覆盖 | `PUT` | `/v1/student/process-records/drafts` | `multipart/form-data`：`metadata` (JSON `{ target, sessionId, resources: [{ sourcePath, fileObjectId, contentSha256 }] }`)、`file` (原样 `.md` Blob + filename)；返回 `draftId`、`draftRevision`、`preview` |
-| `upload --yes` 提交 | `POST` | `/v1/student/process-records/commits` | Header `Idempotency-Key: <1..128 [A-Za-z0-9._~-]>`, Body `{ target, sessionId, draftId, expectedDraftRevision, expectedTranscriptSha256 }`；返回 `.md v1` 与资源映射 `v1` |
+| `upload` 草稿覆盖（`.md` 变化） | `PUT` | `/v1/student/process-records/drafts` | `multipart/form-data`：`metadata` (JSON `{ target, sessionId, resources: [{ sourcePath, fileObjectId, contentSha256 }] }`)、`file` (原样 `.md` Blob + filename)；已有草稿直接覆盖，返回 `draftId`、`draftRevision`、`draftTranscriptMode='uploaded'`、`preview` |
+| `upload` 草稿覆盖（`.md` 未变零重传） | `PUT` | `/v1/student/process-records/drafts` | `application/json`：`{ target, sessionId, reuseLatestTranscriptSha256, resources }`；当 `precheck.transcriptMatched === true` 时跳过 `.md` 字节上传，返回 `draftTranscriptMode='reuse_latest_formal'`；若返回 `409 PROCESS_RECORD_TRANSCRIPT_HASH_MISMATCH` 则自动一次性回退 `multipart` 原样上传 `.md` |
+| `draft show` / 预览对比 | `GET` | `/v1/student/process-records/drafts?target=...&sessionId=...` | `target`（JSON）与 `sessionId` 放 Query（绝不放 URL Path）；返回 `draftId`、`draftRevision`、`draftTranscriptMode`、`lifecycleState`、`preview` 与相对最新正式版的 `diffSummary`（无草稿返回 `404 PROCESS_RECORD_DRAFT_NOT_FOUND`） |
+| `draft discard` | `DELETE` | `/v1/student/process-records/drafts` | JSON Body `{ target, sessionId }`；删除未提交草稿且保持已发布正式 `.md` 与资源映射完整无损（无草稿返回 `404 PROCESS_RECORD_DRAFT_NOT_FOUND`） |
+| `upload --yes` 提交 | `POST` | `/v1/student/process-records/commits` | Header `Idempotency-Key: <1..128 [A-Za-z0-9._~-]>`, Body `{ target, sessionId, draftId, expectedDraftRevision, expectedTranscriptSha256 }`；支持首次 `.md v1`、续传双维度分版（`.md` 升不可变 `v(N+1)` / 未变复用 `vN`、资源 `v1→v2`/移出 `isActive=false`）及无变化短路 `unchanged: true`（HTTP 200） |
+
+### 同 `sessionId` 多里程碑留档与双维度判重规则
+
+1. **三元组隔离**：服务端按 `(userId, milestoneId, sessionId)` 联合唯一索引留档。同一里程碑下重复 `upload` 属于续传覆盖；将同一本地 `sessionId` 传入不同 `milestoneId` 时各自独立留档，草稿、`.md` 版本号与资源映射互不干扰。
+2. **强制完整本地 `.md`**：CLI 每次 `upload` 均校验磁盘完整 `.md` 文件并计算 `transcriptSha256`，严禁接受局部文本 delta 或改写本地 `.md`。
+3. **双维度分版语义**：
+   - `.md` SHA-256 变化 → 服务端生成新的不可变版本 `v(N+1)`（旧正式 `.md` 永久保留）。
+   - `.md` SHA-256 未变且 `precheck.transcriptMatched === true` → CLI 走 JSON `reuseLatestTranscriptSha256` 模式，0 字节重传、不升 `.md` 版本号；若附件有增改删则仅更新资源映射表并推进 `commitRevision`。
+   - `.md` 与规范化附件清单均无变化 → `POST /commits` 短路返回 `unchanged: true`，清理草稿且不递增任何版本。
 
 ## 4. 跨平台路径规范化与单次去重（`scripts/path-normalizer.mjs`）
 
@@ -60,7 +72,8 @@
 - `PROCESS_RECORD_CONFLICTING_PATH_IN_REQUEST`：同次上传内规范化路径相同但内容 SHA-256 冲突。
 - `COMMON_IDEMPOTENCY_CONFLICT` / `idempotency_conflict`：复用已绑定其他参数的 `--idempotency-key`。
 - `idempotency_in_progress`：服务端正在处理同 `Idempotency-Key` 提交（`COMMON_IDEMPOTENCY_IN_PROGRESS`），可保留本地文件并持同 key 重试。
-- `version_mismatch` / `PROCESS_RECORD_DRAFT_NOT_FOUND`：草稿版本不匹配或草稿缺失（终态 4xx 拒绝，清理失效待提交缓存）。
+- `version_mismatch` / `PROCESS_RECORD_DRAFT_NOT_FOUND`：草稿版本不匹配或当前会话不存在活跃草稿（`404`，不影响已发布的正式 `.md` 与资源映射；`--yes` 提交时清理失效待提交缓存）。
+- `PROCESS_RECORD_TRANSCRIPT_HASH_MISMATCH`：`409`，JSON 复用模式 `reuseLatestTranscriptSha256` 与服务端最新正式 `.md` 不一致；`upload` 会自动一次性回退 `multipart/form-data` 上传完整原样 `.md`。
 - `timeout` / `unreachable`：`--yes` 提交超时或网络失败时保留全部本地文件并输出 `Idempotency-Key` 供幂等重试（可用 `--timeout-ms <ms>` 或 `XAI_STUDENT_PROCESS_TIMEOUT_MS` 控制单次 HTTP 请求超时）。
 
 ### `upload` 附件传参

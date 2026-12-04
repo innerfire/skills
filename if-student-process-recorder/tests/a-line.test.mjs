@@ -739,11 +739,118 @@ function createMockProcessRecordServer(options = {}) {
   const filesBySha = new Map()
   const filesById = new Map()
   const draftsByKey = new Map()
+  const sessionsByKey = new Map()
   const commitsByIdempotencyKey = new Map()
-  let nextDraftRevision = 0
+  const closedMilestones = new Set()
+  let closeNextCommitMilestoneId = null
+  let forceTranscriptHashMismatchOnce = Boolean(options.forceTranscriptHashMismatchOnce)
+  let delayNextCommitMs = 0
   let commitCallCount = 0
   let fileUploadCount = 0
   let draftUpsertCount = 0
+  let multipartDraftUploadCount = 0
+  let jsonReuseDraftCount = 0
+  let sessionSeq = 0
+  let mappingSeq = 0
+  let transcriptVersionSeq = 0
+
+  const getSessionState = (milestoneId, sessionId, target) => {
+    const key = `${milestoneId}:${sessionId}`
+    let session = sessionsByKey.get(key)
+    if (!session) {
+      sessionSeq += 1
+      session = {
+        key,
+        sessionIdRef: `01930000-2222-7000-8000-${String(sessionSeq).padStart(12, '0')}`,
+        sessionId,
+        target,
+        lifecycleState: 'draft_only',
+        latestTranscriptVersionNo: 0,
+        latestTranscriptVersionId: null,
+        latestTranscriptFileObjectId: null,
+        latestTranscriptSha256: null,
+        latestTranscriptByteLength: 0,
+        commitRevision: 0,
+        lastDraftRevision: 0,
+        lastCommittedAt: null,
+        transcriptVersions: [],
+        latestByPath: new Map(),
+        activeByPath: new Map(),
+        allHistoricalRows: [],
+      }
+      sessionsByKey.set(key, session)
+    }
+    return session
+  }
+
+  const computeDiffSummary = (session, draftTranscriptSha256, draftResources) => {
+    const hasPublishedBaseline = session.lifecycleState === 'published' && session.latestTranscriptVersionNo >= 1
+    const transcriptChanged = !hasPublishedBaseline || draftTranscriptSha256 !== session.latestTranscriptSha256
+    const addedResources = []
+    const updatedResources = []
+    const removedResources = []
+    let unchangedResourceCount = 0
+
+    const draftPaths = new Set()
+    const sortedResources = [...draftResources].sort((a, b) => (a.normalizedPath < b.normalizedPath ? -1 : a.normalizedPath > b.normalizedPath ? 1 : 0))
+    for (const resource of sortedResources) {
+      draftPaths.add(resource.normalizedPath)
+      const active = session.activeByPath.get(resource.normalizedPath)
+      if (!active) {
+        const prior = session.latestByPath.get(resource.normalizedPath)
+        addedResources.push({
+          normalizedPath: resource.normalizedPath,
+          fileName: resource.fileName,
+          contentSha256: resource.contentSha256,
+          fileSize: resource.fileSize,
+          previousVersionNo: prior ? prior.versionNo : null,
+          nextVersionNo: prior ? prior.versionNo + 1 : 1,
+        })
+      }
+      else if (active.contentSha256 !== resource.contentSha256) {
+        updatedResources.push({
+          normalizedPath: resource.normalizedPath,
+          fileName: resource.fileName,
+          contentSha256: resource.contentSha256,
+          fileSize: resource.fileSize,
+          previousVersionNo: active.versionNo,
+          nextVersionNo: active.versionNo + 1,
+        })
+      }
+      else {
+        unchangedResourceCount += 1
+      }
+    }
+
+    for (const [normalizedPath, active] of session.activeByPath.entries()) {
+      if (!draftPaths.has(normalizedPath)) {
+        removedResources.push({
+          normalizedPath: active.normalizedPath,
+          fileName: active.fileName,
+          contentSha256: active.contentSha256,
+          fileSize: active.fileSize,
+          previousVersionNo: active.versionNo,
+          nextVersionNo: null,
+        })
+      }
+    }
+    removedResources.sort((a, b) => (a.normalizedPath < b.normalizedPath ? -1 : a.normalizedPath > b.normalizedPath ? 1 : 0))
+
+    const resourcesChanged = addedResources.length > 0 || updatedResources.length > 0 || removedResources.length > 0
+    return {
+      hasPublishedBaseline,
+      latestPublishedTranscriptVersionNo: session.latestTranscriptVersionNo,
+      latestPublishedTranscriptSha256: session.latestTranscriptSha256,
+      latestPublishedCommitRevision: session.commitRevision,
+      transcriptChanged,
+      resourcesChanged,
+      wouldCreateNewCommit: transcriptChanged || resourcesChanged,
+      addedResources,
+      updatedResources,
+      removedResources,
+      unchangedResourceCount,
+    }
+  }
 
   const defaultCatalog = options.catalog || {
     schemaVersion: 1,
@@ -922,13 +1029,25 @@ function createMockProcessRecordServer(options = {}) {
       if (req.method === 'GET' && reqUrl.pathname === '/v1/student/process-records/targets') {
         const onlyOpen = reqUrl.searchParams.get('onlyOpen') === 'true'
         const targetType = reqUrl.searchParams.get('targetType') || 'all'
+        const applyMilestoneOverride = (m) => {
+          if (!closedMilestones.has(m.milestoneId)) return m
+          return {
+            ...m,
+            milestoneOpen: false,
+            isOpen: false,
+            allowedActions: ['read'],
+          }
+        }
         const courseSchedules = targetType === 'practice_milestone'
           ? []
           : defaultCatalog.courseSchedules
-              .map(schedule => ({
-                ...schedule,
-                milestones: onlyOpen ? schedule.milestones.filter(m => m.isOpen && schedule.derivedStatus === 'learning') : schedule.milestones,
-              }))
+              .map((schedule) => {
+                const milestones = schedule.milestones.map(applyMilestoneOverride)
+                return {
+                  ...schedule,
+                  milestones: onlyOpen ? milestones.filter(m => m.isOpen && schedule.derivedStatus === 'learning') : milestones,
+                }
+              })
               .filter(schedule => schedule.milestones.length > 0)
         const practiceChecklists = targetType === 'schedule_milestone'
           ? []
@@ -936,12 +1055,15 @@ function createMockProcessRecordServer(options = {}) {
               .map(checklist => ({
                 ...checklist,
                 tasks: checklist.tasks
-                  .map(task => ({
-                    ...task,
-                    milestones: onlyOpen
-                      ? task.milestones.filter(m => m.isOpen && task.taskOpen && checklist.derivedStatus === 'learning' && task.subScheduleDerivedStatus === 'learning')
-                      : task.milestones,
-                  }))
+                  .map((task) => {
+                    const milestones = task.milestones.map(applyMilestoneOverride)
+                    return {
+                      ...task,
+                      milestones: onlyOpen
+                        ? milestones.filter(m => m.isOpen && task.taskOpen && checklist.derivedStatus === 'learning' && task.subScheduleDerivedStatus === 'learning')
+                        : milestones,
+                    }
+                  })
                   .filter(task => task.milestones.length > 0),
               }))
               .filter(checklist => checklist.tasks.length > 0)
@@ -958,6 +1080,12 @@ function createMockProcessRecordServer(options = {}) {
         const json = JSON.parse(rawBody.toString('utf8'))
         const forbidden = findForbiddenKeys(json)
         if (forbidden) return sendErr(res, 400, 'PROCESS_RECORD_SUBMISSION_BINDING_FORBIDDEN', `forbidden ${forbidden}`)
+        const session = sessionsByKey.get(`${json.target.milestoneId}:${json.sessionId}`)
+        const transcriptMatched = Boolean(
+          json.transcriptSha256
+          && session?.latestTranscriptSha256
+          && session.latestTranscriptSha256 === json.transcriptSha256,
+        )
         const attachmentSha256s = Array.isArray(json.attachmentSha256s) ? json.attachmentSha256s : []
         const matchedFiles = []
         const missingSha256s = []
@@ -977,8 +1105,8 @@ function createMockProcessRecordServer(options = {}) {
         }
         return sendOk(res, 200, {
           schemaVersion: 1,
-          sessionExists: draftsByKey.size > 0,
-          transcriptMatched: false,
+          sessionExists: Boolean(session),
+          transcriptMatched,
           matchedFiles,
           missingSha256s,
         })
@@ -1021,22 +1149,47 @@ function createMockProcessRecordServer(options = {}) {
         })
       }
 
-      if (req.method === 'PUT' && reqUrl.pathname === '/v1/student/process-records/drafts') {
-        const form = await new Response(rawBody, {
-          headers: { 'content-type': req.headers['content-type'] || '' },
-        }).formData()
-        const metadata = JSON.parse(String(form.get('metadata') || '{}'))
-        const forbidden = findForbiddenKeys(metadata)
+      if (req.method === 'GET' && reqUrl.pathname === '/v1/student/process-records/drafts') {
+        const rawTarget = reqUrl.searchParams.get('target')
+        const sessionId = reqUrl.searchParams.get('sessionId')
+        if (!rawTarget || !sessionId) {
+          return sendErr(res, 400, 'COMMON_INVALID_ARGUMENT', 'missing target or sessionId')
+        }
+        const target = JSON.parse(rawTarget)
+        const forbidden = findForbiddenKeys(target)
         if (forbidden) return sendErr(res, 400, 'PROCESS_RECORD_SUBMISSION_BINDING_FORBIDDEN', `forbidden ${forbidden}`)
-        const file = form.get('file')
-        if (!file || typeof file === 'string') return sendErr(res, 400, 'COMMON_INVALID_ARGUMENT', 'missing transcript file')
-        const transcriptBytes = Buffer.from(await file.arrayBuffer())
-        const transcriptSha256 = sha256Hex(transcriptBytes)
-        draftUpsertCount += 1
-        nextDraftRevision += 1
-        const draftId = `01930000-1111-7000-8000-${String(nextDraftRevision).padStart(12, '0')}`
+        const key = `${target.milestoneId}:${sessionId}`
+        const draftState = draftsByKey.get(key)
+        const session = sessionsByKey.get(key)
+        if (!draftState || !session) {
+          return sendErr(res, 404, 'PROCESS_RECORD_DRAFT_NOT_FOUND', '当前会话不存在未提交草稿')
+        }
+        const totalResourceBytes = draftState.resources.reduce((acc, r) => acc + r.fileSize, 0)
+        return sendOk(res, 200, {
+          schemaVersion: 1,
+          draftId: draftState.draftId,
+          sessionIdRef: session.sessionIdRef,
+          sessionId,
+          lifecycleState: session.lifecycleState,
+          draftRevision: draftState.draftRevision,
+          draftTranscriptMode: draftState.draftTranscriptMode,
+          draftTranscriptSha256: draftState.transcriptSha256,
+          draftTranscriptByteLength: draftState.transcriptByteLength,
+          expiresAt: '2027-01-01T00:00:00.000Z',
+          preview: {
+            transcriptByteLength: draftState.transcriptByteLength,
+            transcriptSha256: draftState.transcriptSha256,
+            resourceCount: draftState.resources.length,
+            totalResourceBytes,
+            resources: draftState.resources,
+          },
+          diffSummary: computeDiffSummary(session, draftState.transcriptSha256, draftState.resources),
+        })
+      }
 
-        const previewResources = (metadata.resources || []).map((item) => {
+      if (req.method === 'PUT' && reqUrl.pathname === '/v1/student/process-records/drafts') {
+        const contentType = String(req.headers['content-type'] || '')
+        const buildPreviewResources = rawResources => (rawResources || []).map((item) => {
           const normalizedPath = normalizeProcessRecordPath(item.sourcePath)
           const fileName = extractProcessRecordFileName(normalizedPath)
           const uploaded = filesById.get(item.fileObjectId)
@@ -1052,35 +1205,108 @@ function createMockProcessRecordServer(options = {}) {
           }
         })
 
+        let metadata
+        let draftTranscriptMode
+        let transcriptBytes = null
+        let transcriptSha256
+        let transcriptByteLength
+
+        if (/^application\/json(?:\s*;.*)?$/i.test(contentType)) {
+          metadata = JSON.parse(rawBody.toString('utf8'))
+          const forbidden = findForbiddenKeys(metadata)
+          if (forbidden) return sendErr(res, 400, 'PROCESS_RECORD_SUBMISSION_BINDING_FORBIDDEN', `forbidden ${forbidden}`)
+          const session = sessionsByKey.get(`${metadata.target.milestoneId}:${metadata.sessionId}`)
+          if (forceTranscriptHashMismatchOnce) {
+            forceTranscriptHashMismatchOnce = false
+            return sendErr(res, 409, 'PROCESS_RECORD_TRANSCRIPT_HASH_MISMATCH', '会话最新正式正文摘要已变更，请上传完整 .md 文件')
+          }
+          if (
+            !session
+            || session.lifecycleState !== 'published'
+            || session.latestTranscriptSha256 !== metadata.reuseLatestTranscriptSha256
+          ) {
+            return sendErr(res, 409, 'PROCESS_RECORD_TRANSCRIPT_HASH_MISMATCH', '会话最新正式正文摘要不一致，请上传完整 .md 文件')
+          }
+          jsonReuseDraftCount += 1
+          draftTranscriptMode = 'reuse_latest_formal'
+          transcriptSha256 = session.latestTranscriptSha256
+          transcriptByteLength = session.latestTranscriptByteLength
+        }
+        else {
+          const form = await new Response(rawBody, {
+            headers: { 'content-type': contentType },
+          }).formData()
+          metadata = JSON.parse(String(form.get('metadata') || '{}'))
+          const forbidden = findForbiddenKeys(metadata)
+          if (forbidden) return sendErr(res, 400, 'PROCESS_RECORD_SUBMISSION_BINDING_FORBIDDEN', `forbidden ${forbidden}`)
+          const file = form.get('file')
+          if (!file || typeof file === 'string') return sendErr(res, 400, 'COMMON_INVALID_ARGUMENT', 'missing transcript file')
+          transcriptBytes = Buffer.from(await file.arrayBuffer())
+          transcriptSha256 = sha256Hex(transcriptBytes)
+          transcriptByteLength = transcriptBytes.byteLength
+          multipartDraftUploadCount += 1
+          draftTranscriptMode = 'uploaded'
+        }
+
+        draftUpsertCount += 1
+        const session = getSessionState(metadata.target.milestoneId, metadata.sessionId, metadata.target)
+        session.lastDraftRevision += 1
+        const draftRevision = session.lastDraftRevision
+        const existingDraft = draftsByKey.get(session.key)
+        const draftId = existingDraft?.draftId || `01930000-1111-7000-8000-${String(draftUpsertCount).padStart(12, '0')}`
+        const previewResources = buildPreviewResources(metadata.resources)
         const totalResourceBytes = previewResources.reduce((acc, r) => acc + r.fileSize, 0)
+
         const draftState = {
           draftId,
           sessionId: metadata.sessionId,
           target: metadata.target,
-          draftRevision: nextDraftRevision,
+          draftRevision,
+          draftTranscriptMode,
           transcriptBytes,
           transcriptSha256,
-          transcriptByteLength: transcriptBytes.byteLength,
+          transcriptByteLength,
           resources: previewResources,
         }
-        draftsByKey.set(`${metadata.target.milestoneId}:${metadata.sessionId}`, draftState)
+        draftsByKey.set(session.key, draftState)
 
         return sendOk(res, 200, {
           schemaVersion: 1,
           draftId,
-          sessionIdRef: '01930000-2222-7000-8000-000000000001',
-          draftRevision: nextDraftRevision,
-          draftTranscriptMode: 'uploaded',
+          sessionIdRef: session.sessionIdRef,
+          draftRevision,
+          draftTranscriptMode,
           draftTranscriptSha256: transcriptSha256,
-          draftTranscriptByteLength: transcriptBytes.byteLength,
+          draftTranscriptByteLength: transcriptByteLength,
           expiresAt: '2027-01-01T00:00:00.000Z',
           preview: {
-            transcriptByteLength: transcriptBytes.byteLength,
+            transcriptByteLength,
             transcriptSha256,
             resourceCount: previewResources.length,
             totalResourceBytes,
             resources: previewResources,
           },
+        })
+      }
+
+      if (req.method === 'DELETE' && reqUrl.pathname === '/v1/student/process-records/drafts') {
+        const body = JSON.parse(rawBody.toString('utf8'))
+        const forbidden = findForbiddenKeys(body)
+        if (forbidden) return sendErr(res, 400, 'PROCESS_RECORD_SUBMISSION_BINDING_FORBIDDEN', `forbidden ${forbidden}`)
+        const key = `${body.target.milestoneId}:${body.sessionId}`
+        const session = sessionsByKey.get(key)
+        const draftState = draftsByKey.get(key)
+        if (!session || !draftState) {
+          return sendErr(res, 404, 'PROCESS_RECORD_DRAFT_NOT_FOUND', '当前会话不存在可放弃的草稿')
+        }
+        draftsByKey.delete(key)
+        return sendOk(res, 200, {
+          schemaVersion: 1,
+          discarded: true,
+          sessionIdRef: session.sessionIdRef,
+          draftId: draftState.draftId,
+          draftRevision: draftState.draftRevision,
+          lastDraftRevision: session.lastDraftRevision,
         })
       }
 
@@ -1107,11 +1333,21 @@ function createMockProcessRecordServer(options = {}) {
           if (existingCommit.requestFingerprint !== requestFingerprint) {
             return sendErr(res, 409, 'COMMON_IDEMPOTENCY_CONFLICT', '幂等键已用于其他提交参数')
           }
-          return sendOk(res, 201, existingCommit.data)
+          return sendOk(res, existingCommit.data.unchanged ? 200 : 201, existingCommit.data)
         }
 
-        const draftState = draftsByKey.get(`${body.target.milestoneId}:${body.sessionId}`)
-        if (!draftState) {
+        if (closedMilestones.has(body.target.milestoneId) || closeNextCommitMilestoneId === body.target.milestoneId) {
+          if (closeNextCommitMilestoneId === body.target.milestoneId) {
+            closedMilestones.add(body.target.milestoneId)
+            closeNextCommitMilestoneId = null
+          }
+          return sendErr(res, 409, 'PROCESS_RECORD_TARGET_CLOSED', '目标里程碑已被教师关闭，禁止提交')
+        }
+
+        const key = `${body.target.milestoneId}:${body.sessionId}`
+        const session = sessionsByKey.get(key)
+        const draftState = draftsByKey.get(key)
+        if (!session || !draftState) {
           return sendErr(res, 404, 'PROCESS_RECORD_DRAFT_NOT_FOUND', '草稿不存在')
         }
         if (
@@ -1122,33 +1358,108 @@ function createMockProcessRecordServer(options = {}) {
           return sendErr(res, 412, 'COMMON_VERSION_MISMATCH', '草稿版本不匹配')
         }
 
-        const commitData = {
-          schemaVersion: 1,
-          sessionIdRef: '01930000-2222-7000-8000-000000000001',
-          sessionId: body.sessionId,
-          unchanged: false,
-          commitRevision: 1,
-          latestTranscriptVersionNo: 1,
-          transcriptVersionId: '01930000-3333-7000-8000-000000000001',
-          transcriptFileObjectId: '01930000-4444-7000-8000-000000000001',
-          transcriptSha256: draftState.transcriptSha256,
-          transcriptByteLength: draftState.transcriptByteLength,
-          activeResourceCount: draftState.resources.length,
-          activeResourceTotalBytes: draftState.resources.reduce((acc, r) => acc + r.fileSize, 0),
-          committedAt: '2026-12-04T10:00:00.000Z',
-          resources: draftState.resources.map((r, idx) => ({
-            id: `01930000-5555-7000-8000-${String(idx + 1).padStart(12, '0')}`,
-            sourcePath: r.sourcePath,
-            normalizedPath: r.normalizedPath,
-            fileName: r.fileName,
-            versionNo: 1,
-            isLatest: true,
-            isActive: true,
-            fileObjectId: r.fileObjectId,
-            contentSha256: r.contentSha256,
-            mimeType: r.mimeType,
-            fileSize: r.fileSize,
-          })),
+        const diff = computeDiffSummary(session, draftState.transcriptSha256, draftState.resources)
+        let commitData
+
+        if (!diff.wouldCreateNewCommit) {
+          const activeResources = [...session.activeByPath.values()].sort((a, b) => (a.normalizedPath < b.normalizedPath ? -1 : a.normalizedPath > b.normalizedPath ? 1 : 0))
+          commitData = {
+            schemaVersion: 1,
+            sessionIdRef: session.sessionIdRef,
+            sessionId: body.sessionId,
+            unchanged: true,
+            commitRevision: session.commitRevision,
+            latestTranscriptVersionNo: session.latestTranscriptVersionNo,
+            transcriptVersionId: session.latestTranscriptVersionId,
+            transcriptFileObjectId: session.latestTranscriptFileObjectId,
+            transcriptSha256: session.latestTranscriptSha256,
+            transcriptByteLength: session.latestTranscriptByteLength,
+            activeResourceCount: activeResources.length,
+            activeResourceTotalBytes: activeResources.reduce((acc, r) => acc + r.fileSize, 0),
+            committedAt: session.lastCommittedAt,
+            resources: activeResources,
+          }
+        }
+        else {
+          const nextCommitRevision = session.commitRevision + 1
+          const draftPaths = new Set(draftState.resources.map(r => r.normalizedPath))
+          for (const [normalizedPath, activeRow] of session.activeByPath.entries()) {
+            if (!draftPaths.has(normalizedPath)) {
+              activeRow.isActive = false
+              activeRow.deactivatedInCommitRevision = nextCommitRevision
+              session.activeByPath.delete(normalizedPath)
+            }
+          }
+
+          const sortedDraftResources = [...draftState.resources].sort((a, b) => (a.normalizedPath < b.normalizedPath ? -1 : a.normalizedPath > b.normalizedPath ? 1 : 0))
+          const activeMappings = []
+          for (const resource of sortedDraftResources) {
+            const latestRow = session.latestByPath.get(resource.normalizedPath)
+            if (latestRow && latestRow.isActive && latestRow.contentSha256 === resource.contentSha256) {
+              activeMappings.push({ ...latestRow })
+              continue
+            }
+            let nextVersionNo = 1
+            if (latestRow) {
+              latestRow.isLatest = false
+              nextVersionNo = latestRow.versionNo + 1
+            }
+            mappingSeq += 1
+            const newRow = {
+              id: `01930000-5555-7000-8000-${String(mappingSeq).padStart(12, '0')}`,
+              sourcePath: resource.sourcePath,
+              normalizedPath: resource.normalizedPath,
+              fileName: resource.fileName,
+              versionNo: nextVersionNo,
+              isLatest: true,
+              isActive: true,
+              fileObjectId: resource.fileObjectId,
+              contentSha256: resource.contentSha256,
+              mimeType: resource.mimeType,
+              fileSize: resource.fileSize,
+              introducedInCommitRevision: nextCommitRevision,
+            }
+            session.latestByPath.set(resource.normalizedPath, newRow)
+            session.activeByPath.set(resource.normalizedPath, newRow)
+            session.allHistoricalRows.push(newRow)
+            activeMappings.push({ ...newRow })
+          }
+
+          if (diff.transcriptChanged) {
+            session.latestTranscriptVersionNo += 1
+            transcriptVersionSeq += 1
+            session.latestTranscriptVersionId = `01930000-3333-7000-8000-${String(transcriptVersionSeq).padStart(12, '0')}`
+            session.latestTranscriptFileObjectId = `01930000-4444-7000-8000-${String(transcriptVersionSeq).padStart(12, '0')}`
+            session.latestTranscriptSha256 = draftState.transcriptSha256
+            session.latestTranscriptByteLength = draftState.transcriptByteLength
+            session.transcriptVersions.push({
+              versionNo: session.latestTranscriptVersionNo,
+              sha256: draftState.transcriptSha256,
+              bytes: draftState.transcriptBytes,
+              commitRevision: nextCommitRevision,
+            })
+          }
+
+          session.lifecycleState = 'published'
+          session.commitRevision = nextCommitRevision
+          session.lastCommittedAt = new Date().toISOString()
+
+          commitData = {
+            schemaVersion: 1,
+            sessionIdRef: session.sessionIdRef,
+            sessionId: body.sessionId,
+            unchanged: false,
+            commitRevision: session.commitRevision,
+            latestTranscriptVersionNo: session.latestTranscriptVersionNo,
+            transcriptVersionId: session.latestTranscriptVersionId,
+            transcriptFileObjectId: session.latestTranscriptFileObjectId,
+            transcriptSha256: session.latestTranscriptSha256,
+            transcriptByteLength: session.latestTranscriptByteLength,
+            activeResourceCount: activeMappings.length,
+            activeResourceTotalBytes: activeMappings.reduce((acc, r) => acc + r.fileSize, 0),
+            committedAt: session.lastCommittedAt,
+            resources: activeMappings,
+          }
         }
 
         commitsByIdempotencyKey.set(idempotencyKey, {
@@ -1156,14 +1467,18 @@ function createMockProcessRecordServer(options = {}) {
           rawBodyText: rawBody.toString('utf8'),
           data: commitData,
         })
-        draftsByKey.delete(`${body.target.milestoneId}:${body.sessionId}`)
+        draftsByKey.delete(key)
 
-        if (options.delayFirstCommitMs && commitCallCount === 1) {
-          await new Promise(resolveDelay => setTimeout(resolveDelay, options.delayFirstCommitMs))
+        const delayMs = delayNextCommitMs > 0
+          ? delayNextCommitMs
+          : (options.delayFirstCommitMs && commitCallCount === 1 ? options.delayFirstCommitMs : 0)
+        if (delayMs > 0) {
+          if (delayNextCommitMs > 0) delayNextCommitMs = 0
+          await new Promise(resolveDelay => setTimeout(resolveDelay, delayMs))
           if (res.writableEnded || res.destroyed) return
         }
 
-        return sendOk(res, 201, commitData)
+        return sendOk(res, commitData.unchanged ? 200 : 201, commitData)
       }
 
       return sendErr(res, 404, 'NOT_FOUND', `Unhandled ${req.method} ${reqUrl.pathname}`)
@@ -1183,12 +1498,27 @@ function createMockProcessRecordServer(options = {}) {
       server.closeAllConnections?.()
       server.close()
     },
+    setMilestoneClosed(milestoneId, closed = true) {
+      if (closed) closedMilestones.add(milestoneId)
+      else closedMilestones.delete(milestoneId)
+    },
+    closeMilestoneOnNextCommit(milestoneId) {
+      closeNextCommitMilestoneId = milestoneId
+    },
+    triggerTranscriptHashMismatchOnce() {
+      forceTranscriptHashMismatchOnce = true
+    },
+    delayNextCommit(ms) {
+      delayNextCommitMs = ms
+    },
     getStats() {
       return {
         requests,
         commitCallCount,
         fileUploadCount,
         draftUpsertCount,
+        multipartDraftUploadCount,
+        jsonReuseDraftCount,
         uploadedTranscripts: [...requests]
           .filter(r => r.method === 'PUT' && r.pathname === '/v1/student/process-records/drafts')
           .map(r => r.rawBody),
@@ -1200,6 +1530,9 @@ function createMockProcessRecordServer(options = {}) {
     },
     getDraftsMap() {
       return draftsByKey
+    },
+    getSessionsMap() {
+      return sessionsByKey
     },
   }
 }
@@ -1347,7 +1680,7 @@ describe('if-student-process-recorder JSO-407 V5 first upload & commit', { concu
 
         // Local .md unchanged byte-for-byte & uploaded .md matches local bytes 100%
         assert.deepEqual(readFileSync(mdPath), originalMdBytes)
-        const lastDraft = mockServer.getStats().requests.filter(r => r.pathname === '/v1/student/process-records/drafts').pop()
+        const lastDraft = mockServer.getStats().requests.filter(r => r.method === 'PUT' && r.pathname === '/v1/student/process-records/drafts').pop()
         const parsedForm = await new Response(lastDraft.rawBody, {
           headers: { 'content-type': lastDraft.headers['content-type'] },
         }).formData()
@@ -2494,6 +2827,593 @@ describe('if-student-process-recorder JSO-407 V5 first upload & commit', { concu
       finally {
         customServer.closeAllConnections?.()
         customServer.close()
+      }
+    })
+  })
+})
+
+describe('if-student-process-recorder JSO-408 V5 resume, dual-dim dedup & draft lifecycle', { concurrency: false }, () => {
+  test('Scenario 1: resume with .md + img modified, metrics.csv unchanged, old.txt removed -> .md v2 & resource v2/v1/deactivated', async () => {
+    await withEnv(async (dir) => {
+      const mockServer = createMockProcessRecordServer({ validToken: SECRET_TOKEN_1 })
+      const cmsUrl = await mockServer.start()
+      process.env.XAI_STUDENT_PROCESS_CMS_URL = cmsUrl
+
+      await saveSession('xai-student-process', {
+        accessToken: SECRET_TOKEN_1,
+        expiresAt: Math.floor(Date.now() / 1000) + 3600,
+      })
+
+      const workDir = join(dir, 'jso408-s1')
+      mkdirSync(join(workDir, 'data'), { recursive: true })
+      mkdirSync(join(workDir, 'assets'), { recursive: true })
+      mkdirSync(join(workDir, 'tmp'), { recursive: true })
+
+      const mdPath = join(workDir, 'session.md')
+      const metricsPath = join(workDir, 'data', 'metrics.csv')
+      const imgPath = join(workDir, 'assets', 'diagram.png')
+      const oldPath = join(workDir, 'tmp', 'old.txt')
+
+      writeFileSync(mdPath, '# 阶段一记录\n\n首次提交正文。\n', 'utf8')
+      writeFileSync(metricsPath, 'epoch,loss\n1,0.42\n', 'utf8')
+      writeFileSync(imgPath, Buffer.from([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x10]))
+      writeFileSync(oldPath, 'temporary notes v1\n', 'utf8')
+
+      const milestoneId = '01930000-0000-7000-8000-000000000103'
+      const sessionId = 'agent/2026:local-001'
+      const recordScript = join(dirname(dirname(fileURLToPath(import.meta.url))), 'scripts', 'record.mjs')
+
+      try {
+        // 1. Initial formal commit (.md v1, metrics.csv v1, diagram.png v1, old.txt v1)
+        const v1Commit = await dispatch(parseArgs([
+          'upload',
+          '--milestone-id',
+          milestoneId,
+          '--session-id',
+          sessionId,
+          '--transcript',
+          mdPath,
+          '--attachment',
+          metricsPath,
+          '--attachment',
+          imgPath,
+          '--attachment',
+          oldPath,
+          '--yes',
+        ]))
+        assert.equal(v1Commit.committed, true)
+        assert.equal(v1Commit.unchanged, false)
+        assert.equal(v1Commit.latestTranscriptVersionNo, 1)
+        assert.equal(v1Commit.commitRevision, 1)
+        assert.equal(v1Commit.activeResourceCount, 3)
+        assert.equal(mockServer.getStats().fileUploadCount, 3)
+
+        // 2. Resume edits: update .md + diagram.png, keep metrics.csv unchanged, remove old.txt
+        const updatedMdBytes = Buffer.from('# 阶段二续传记录\n\n更新了实验分析与图片。\n', 'utf8')
+        writeFileSync(mdPath, updatedMdBytes)
+        writeFileSync(imgPath, Buffer.from([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x20, 0x30]))
+
+        // 3. Preview without --yes shows .md v1 -> v2 and resource Diff (added/updated/unchanged/removed)
+        const { stdout: previewTextOut } = await execFileAsync(
+          process.execPath,
+          [
+            recordScript,
+            'upload',
+            '--milestone-id',
+            milestoneId,
+            '--session-id',
+            sessionId,
+            '--transcript',
+            mdPath,
+            '--attachment',
+            metricsPath,
+            '--attachment',
+            imgPath,
+          ],
+          { encoding: 'utf8', env: process.env },
+        )
+        assert.match(previewTextOut, /v1 -> v2/)
+        assert.match(previewTextOut, /diagram\.png \(v1 -> v2\)/)
+        assert.match(previewTextOut, /复用不变: 1 项/)
+        assert.match(previewTextOut, /old\.txt \(原 v1 -> 标 isActive=false/)
+        assert.match(previewTextOut, /\(userId, milestoneId, sessionId\)/)
+
+        // Precheck skipped metrics.csv and uploaded ONLY the new diagram.png (3 + 1 = 4)
+        assert.equal(mockServer.getStats().fileUploadCount, 4)
+
+        // 4. Commit with --yes -> .md v2, diagram.png v2, metrics.csv v1, old.txt deactivated
+        const { stdout: commitTextOut } = await execFileAsync(
+          process.execPath,
+          [
+            recordScript,
+            'upload',
+            '--milestone-id',
+            milestoneId,
+            '--session-id',
+            sessionId,
+            '--transcript',
+            mdPath,
+            '--attachment',
+            metricsPath,
+            '--attachment',
+            imgPath,
+            '--yes',
+          ],
+          { encoding: 'utf8', env: process.env },
+        )
+        assert.match(commitTextOut, /commitRevision=2, latestTranscriptVersionNo=2/)
+        assert.match(commitTextOut, /不可变 \.md 升版 v1 -> v2/)
+        assert.match(commitTextOut, /unchanged=1, deactivated=1/)
+        assert.match(commitTextOut, /diagram\.png \(v1 -> v2\)/)
+        assert.match(commitTextOut, /deactivated:.*old\.txt \(原 v1 -> isActive=false\)/)
+
+        // Still only 4 physical attachment uploads (metrics.csv skipped on both preview and commit; new img uploaded once)
+        assert.equal(mockServer.getStats().fileUploadCount, 4)
+
+        // Verify local .md untouched byte-for-byte & server preserved v1 + v2 transcripts & deactivated old.txt row
+        assert.deepEqual(readFileSync(mdPath), updatedMdBytes)
+        const sessionState = mockServer.getSessionsMap().get(`${milestoneId}:${sessionId}`)
+        assert.equal(sessionState.transcriptVersions.length, 2)
+        assert.equal(sessionState.latestTranscriptVersionNo, 2)
+        const metricsRow = sessionState.activeByPath.get(normalizeProcessRecordPath(metricsPath))
+        const imgRow = sessionState.activeByPath.get(normalizeProcessRecordPath(imgPath))
+        const oldLatestRow = sessionState.latestByPath.get(normalizeProcessRecordPath(oldPath))
+        assert.equal(metricsRow.versionNo, 1)
+        assert.equal(imgRow.versionNo, 2)
+        assert.equal(oldLatestRow.versionNo, 1)
+        assert.equal(oldLatestRow.isActive, false)
+        assert.equal(oldLatestRow.deactivatedInCommitRevision, 2)
+      }
+      finally {
+        mockServer.stop()
+      }
+    })
+  })
+
+  test('Scenario 2: unchanged .md uses JSON reuseLatestTranscriptSha256 (0 multipart .md uploads) + 409 mismatch auto-fallback', async () => {
+    await withEnv(async (dir) => {
+      const mockServer = createMockProcessRecordServer({ validToken: SECRET_TOKEN_1 })
+      const cmsUrl = await mockServer.start()
+      process.env.XAI_STUDENT_PROCESS_CMS_URL = cmsUrl
+
+      await saveSession('xai-student-process', {
+        accessToken: SECRET_TOKEN_1,
+        expiresAt: Math.floor(Date.now() / 1000) + 3600,
+      })
+
+      const workDir = join(dir, 'jso408-s2')
+      mkdirSync(join(workDir, 'extra'), { recursive: true })
+      const mdPath = join(workDir, 'transcript.md')
+      const extraPng = join(workDir, 'extra', 'chart.png')
+      const mdBytes = Buffer.from('# 稳定版正文\n\n这段正文后续不再变动。\n', 'utf8')
+      writeFileSync(mdPath, mdBytes)
+      writeFileSync(extraPng, Buffer.from([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x77, 0x88]))
+
+      const milestoneId = '01930000-0000-7000-8000-000000000103'
+      const sessionId = 'agent/2026:reuse-001'
+
+      try {
+        // 1. Seed .md v1
+        const initRes = await dispatch(parseArgs([
+          'upload',
+          '--milestone-id',
+          milestoneId,
+          '--session-id',
+          sessionId,
+          '--transcript',
+          mdPath,
+          '--yes',
+        ]))
+        assert.equal(initRes.latestTranscriptVersionNo, 1)
+        assert.equal(mockServer.getStats().multipartDraftUploadCount, 1)
+        assert.equal(mockServer.getStats().jsonReuseDraftCount, 0)
+
+        // 2. Unchanged .md + new chart.png -> preview uses application/json reuseLatestTranscriptSha256 (0 new multipart!)
+        const previewReuse = await dispatch(parseArgs([
+          'upload',
+          '--milestone-id',
+          milestoneId,
+          '--session-id',
+          sessionId,
+          '--transcript',
+          mdPath,
+          '--attachment',
+          extraPng,
+        ]))
+        assert.equal(previewReuse.mode, 'preview')
+        assert.equal(previewReuse.transcript.matchedLatestFormal, true)
+        assert.equal(previewReuse.transcript.uploadSkipped, true)
+        assert.equal(previewReuse.transcript.fallbackToMultipart, false)
+        assert.equal(previewReuse.transcript.action, 'reuse_latest_formal')
+        assert.equal(previewReuse.transcript.previousVersionNo, 1)
+        assert.equal(previewReuse.transcript.nextVersionNo, 1)
+        assert.equal(previewReuse.draftTranscriptMode, 'reuse_latest_formal')
+        assert.equal(mockServer.getStats().multipartDraftUploadCount, 1)
+        assert.equal(mockServer.getStats().jsonReuseDraftCount, 1)
+
+        // Verify the PUT /drafts request actually sent application/json with reuseLatestTranscriptSha256
+        const lastPut = mockServer.getStats().requests.filter(r => r.method === 'PUT' && r.pathname === '/v1/student/process-records/drafts').pop()
+        assert.match(String(lastPut.headers['content-type']), /^application\/json/i)
+        const lastPutJson = JSON.parse(lastPut.rawBody.toString('utf8'))
+        assert.equal(lastPutJson.reuseLatestTranscriptSha256, sha256Hex(mdBytes))
+        assert.equal(lastPutJson.resources.length, 1)
+
+        // 3. Commit with --yes -> still 0 additional multipart .md uploads, .md stays v1, chart.png gets v1
+        const commitReuse = await dispatch(parseArgs([
+          'upload',
+          '--milestone-id',
+          milestoneId,
+          '--session-id',
+          sessionId,
+          '--transcript',
+          mdPath,
+          '--attachment',
+          extraPng,
+          '--yes',
+        ]))
+        assert.equal(commitReuse.committed, true)
+        assert.equal(commitReuse.unchanged, false)
+        assert.equal(commitReuse.transcriptUploadSkipped, true)
+        assert.equal(commitReuse.latestTranscriptVersionNo, 1)
+        assert.equal(commitReuse.commitRevision, 2)
+        assert.equal(commitReuse.resources.length, 1)
+        assert.equal(commitReuse.resources[0].versionNo, 1)
+        assert.equal(mockServer.getStats().multipartDraftUploadCount, 1)
+        assert.equal(mockServer.getStats().jsonReuseDraftCount, 2)
+
+        // 4. 409 PROCESS_RECORD_TRANSCRIPT_HASH_MISMATCH on JSON PUT /drafts -> auto-fallback once to multipart intact .md
+        mockServer.triggerTranscriptHashMismatchOnce()
+        const extra2 = join(workDir, 'extra', 'notes2.txt')
+        writeFileSync(extra2, 'second attachment\n', 'utf8')
+
+        const fallbackRes = await dispatch(parseArgs([
+          'upload',
+          '--milestone-id',
+          milestoneId,
+          '--session-id',
+          sessionId,
+          '--transcript',
+          mdPath,
+          '--attachment',
+          extraPng,
+          '--attachment',
+          extra2,
+        ]))
+        assert.equal(fallbackRes.mode, 'preview')
+        assert.equal(fallbackRes.transcript.uploadSkipped, false)
+        assert.equal(fallbackRes.transcript.fallbackToMultipart, true)
+        assert.equal(fallbackRes.draftTranscriptMode, 'uploaded')
+        assert.equal(mockServer.getStats().multipartDraftUploadCount, 2)
+        assert.deepEqual(readFileSync(mdPath), mdBytes)
+      }
+      finally {
+        mockServer.stop()
+      }
+    })
+  })
+
+  test('Scenario 3: draft overwrite, draft show/discard + 404, unchanged:true, target-closed failure, timeout retry, multi-milestone sessionId isolation', async () => {
+    await withEnv(async (dir) => {
+      const mockServer = createMockProcessRecordServer({ validToken: SECRET_TOKEN_1 })
+      const cmsUrl = await mockServer.start()
+      process.env.XAI_STUDENT_PROCESS_CMS_URL = cmsUrl
+
+      await saveSession('xai-student-process', {
+        accessToken: SECRET_TOKEN_1,
+        expiresAt: Math.floor(Date.now() / 1000) + 3600,
+      })
+
+      const workDir = join(dir, 'jso408-s3')
+      mkdirSync(workDir, { recursive: true })
+      const mdPath = join(workDir, 'flow.md')
+      const attPath = join(workDir, 'run.log')
+      const originalMd = Buffer.from('# Formal Baseline\n\nv1 body\n', 'utf8')
+      writeFileSync(mdPath, originalMd)
+      writeFileSync(attPath, 'log line 1\n', 'utf8')
+
+      const milestone1 = '01930000-0000-7000-8000-000000000103'
+      const milestonePractice = '01930000-0000-7000-8000-000000000205'
+      const sharedSessionId = 'agent/2026:shared-session'
+      const recordScript = join(dirname(dirname(fileURLToPath(import.meta.url))), 'scripts', 'record.mjs')
+
+      try {
+        // 0. draft show / discard reject forbidden --submission-id & upload-only flags, and return 404 when no draft exists
+        assert.throws(() => parseArgs(['draft', 'show', '--submission-id', 'sub-1']), {
+          code: 'PROCESS_RECORD_SUBMISSION_BINDING_FORBIDDEN',
+        })
+        await assert.rejects(
+          () => dispatch(parseArgs([
+            'draft',
+            'show',
+            '--milestone-id',
+            milestone1,
+            '--session-id',
+            sharedSessionId,
+            '--yes',
+          ])),
+          { code: 'invalid_input' },
+        )
+        await assert.rejects(
+          () => dispatch(parseArgs([
+            'draft',
+            'show',
+            '--milestone-id',
+            milestone1,
+            '--session-id',
+            sharedSessionId,
+          ])),
+          { code: 'PROCESS_RECORD_DRAFT_NOT_FOUND' },
+        )
+        await assert.rejects(
+          () => dispatch(parseArgs([
+            'draft',
+            'discard',
+            '--milestone-id',
+            milestone1,
+            '--session-id',
+            sharedSessionId,
+          ])),
+          { code: 'PROCESS_RECORD_DRAFT_NOT_FOUND' },
+        )
+
+        // 1. Publish formal baseline v1 on milestone1
+        const formalV1 = await dispatch(parseArgs([
+          'upload',
+          '--milestone-id',
+          milestone1,
+          '--session-id',
+          sharedSessionId,
+          '--transcript',
+          mdPath,
+          '--attachment',
+          attPath,
+          '--yes',
+        ]))
+        assert.equal(formalV1.latestTranscriptVersionNo, 1)
+        assert.equal(formalV1.commitRevision, 1)
+
+        // 2. Create draft rev 2 then directly overwrite with draft rev 3 (no DRAFT_ALREADY_EXISTS block!)
+        const draftMdV1 = Buffer.from('# Draft Attempt 1\n', 'utf8')
+        writeFileSync(mdPath, draftMdV1)
+        const d1 = await dispatch(parseArgs([
+          'upload',
+          '--milestone-id',
+          milestone1,
+          '--session-id',
+          sharedSessionId,
+          '--transcript',
+          mdPath,
+          '--attachment',
+          attPath,
+        ]))
+        assert.equal(d1.draftRevision, 2)
+
+        const draftMdV2 = Buffer.from('# Draft Attempt 2 Overwrite\n', 'utf8')
+        writeFileSync(mdPath, draftMdV2)
+        const d2 = await dispatch(parseArgs([
+          'upload',
+          '--milestone-id',
+          milestone1,
+          '--session-id',
+          sharedSessionId,
+          '--transcript',
+          mdPath,
+          '--attachment',
+          attPath,
+        ]))
+        assert.equal(d2.draftRevision, 3)
+        assert.equal(d2.draftId, d1.draftId)
+
+        // Published baseline stays completely untouched while draft is uncommitted
+        const sessionM1 = mockServer.getSessionsMap().get(`${milestone1}:${sharedSessionId}`)
+        assert.equal(sessionM1.latestTranscriptVersionNo, 1)
+        assert.equal(sessionM1.latestTranscriptSha256, sha256Hex(originalMd))
+
+        // 3. draft show returns structured recovery summary & diffSummary, never puts sessionId in URL path
+        const { stdout: showStdout } = await execFileAsync(
+          process.execPath,
+          [
+            recordScript,
+            'draft',
+            'show',
+            '--milestone-id',
+            milestone1,
+            '--session-id',
+            sharedSessionId,
+            '--json',
+          ],
+          { encoding: 'utf8', env: process.env },
+        )
+        const showJson = JSON.parse(showStdout)
+        assert.equal(showJson.ok, true)
+        assert.equal(showJson.mode, 'draft_show')
+        assert.equal(showJson.draftId, d2.draftId)
+        assert.equal(showJson.draftRevision, 3)
+        assert.equal(showJson.draftTranscriptMode, 'uploaded')
+        assert.equal(showJson.diffSummary.transcriptChanged, true)
+        assert.equal(showJson.diffSummary.latestPublishedTranscriptVersionNo, 1)
+        for (const reqInfo of mockServer.getStats().requests) {
+          assert.equal(reqInfo.pathname.includes('shared-session'), false)
+        }
+
+        // 4. draft discard removes active draft and keeps formal v1 completely intact
+        const { stdout: discardText } = await execFileAsync(
+          process.execPath,
+          [
+            recordScript,
+            'draft',
+            'discard',
+            '--milestone-id',
+            milestone1,
+            '--session-id',
+            sharedSessionId,
+          ],
+          { encoding: 'utf8', env: process.env },
+        )
+        assert.match(discardText, /草稿已放弃/)
+        assert.match(discardText, /正式 \.md 与资源映射保持完整无损/)
+        assert.equal(mockServer.getDraftsMap().has(`${milestone1}:${sharedSessionId}`), false)
+        assert.equal(sessionM1.latestTranscriptVersionNo, 1)
+        assert.equal(sessionM1.commitRevision, 1)
+        await assert.rejects(
+          () => dispatch(parseArgs([
+            'draft',
+            'show',
+            '--milestone-id',
+            milestone1,
+            '--session-id',
+            sharedSessionId,
+          ])),
+          { code: 'PROCESS_RECORD_DRAFT_NOT_FOUND' },
+        )
+
+        // 5. No-change upload & commit -> unchanged: true short-circuit without version bumps
+        writeFileSync(mdPath, originalMd)
+        const { stdout: unchangedStdout } = await execFileAsync(
+          process.execPath,
+          [
+            recordScript,
+            'upload',
+            '--milestone-id',
+            milestone1,
+            '--session-id',
+            sharedSessionId,
+            '--transcript',
+            mdPath,
+            '--attachment',
+            attPath,
+            '--yes',
+          ],
+          { encoding: 'utf8', env: process.env },
+        )
+        assert.match(unchangedStdout, /\.md 与文件清单均无变化，未生成新版本/)
+        assert.match(unchangedStdout, /unchanged=true/)
+        assert.equal(sessionM1.latestTranscriptVersionNo, 1)
+        assert.equal(sessionM1.commitRevision, 1)
+
+        // 6. Same sessionId on another milestone (practice_milestone) creates completely independent record
+        const practiceRes = await dispatch(parseArgs([
+          'upload',
+          '--milestone-id',
+          milestonePractice,
+          '--session-id',
+          sharedSessionId,
+          '--transcript',
+          mdPath,
+          '--yes',
+        ]))
+        assert.equal(practiceRes.committed, true)
+        assert.equal(practiceRes.latestTranscriptVersionNo, 1)
+        assert.equal(practiceRes.commitRevision, 1)
+        assert.equal(mockServer.getSessionsMap().size, 2)
+        assert.match(practiceRes.sessionScope.note, /独立留档，互不干扰/)
+
+        // 7. Timeout on resume commit -> prints Idempotency-Key & safe idempotent retry does NOT double-bump version
+        const v2Md = Buffer.from('# Formal V2\n\nTimeout retry test.\n', 'utf8')
+        writeFileSync(mdPath, v2Md)
+        mockServer.delayNextCommit(400)
+        let timeoutPayload
+        try {
+          await execFileAsync(
+            process.execPath,
+            [
+              recordScript,
+              'upload',
+              '--milestone-id',
+              milestone1,
+              '--session-id',
+              sharedSessionId,
+              '--transcript',
+              mdPath,
+              '--attachment',
+              attPath,
+              '--timeout-ms',
+              '100',
+              '--yes',
+              '--json',
+            ],
+            { env: process.env },
+          )
+          assert.fail('Expected timeout on resume commit')
+        }
+        catch (err) {
+          timeoutPayload = JSON.parse(err.stdout)
+        }
+        assert.equal(timeoutPayload.code, 'timeout')
+        assert.equal(timeoutPayload.committed, false)
+        assert.ok(timeoutPayload.idempotencyKey)
+        await new Promise(resolveWait => setTimeout(resolveWait, 380))
+
+        const replayedResume = await dispatch(parseArgs([
+          'upload',
+          '--milestone-id',
+          milestone1,
+          '--session-id',
+          sharedSessionId,
+          '--transcript',
+          mdPath,
+          '--attachment',
+          attPath,
+          '--idempotency-key',
+          timeoutPayload.idempotencyKey,
+          '--yes',
+        ]))
+        assert.equal(replayedResume.committed, true)
+        assert.equal(replayedResume.latestTranscriptVersionNo, 2)
+        assert.equal(replayedResume.commitRevision, 2)
+        assert.deepEqual(readFileSync(mdPath), v2Md)
+
+        // 8. Teacher closes milestone mid-flight right before POST /commits -> 409 PROCESS_RECORD_TARGET_CLOSED, committed: false, local files intact
+        const v3Md = Buffer.from('# Formal V3 Blocked\n', 'utf8')
+        writeFileSync(mdPath, v3Md)
+        mockServer.closeMilestoneOnNextCommit(milestone1)
+        let closedCommitPayload
+        try {
+          await execFileAsync(
+            process.execPath,
+            [
+              recordScript,
+              'upload',
+              '--milestone-id',
+              milestone1,
+              '--session-id',
+              sharedSessionId,
+              '--transcript',
+              mdPath,
+              '--attachment',
+              attPath,
+              '--yes',
+              '--json',
+            ],
+            { env: process.env },
+          )
+          assert.fail('Expected PROCESS_RECORD_TARGET_CLOSED on POST /commits')
+        }
+        catch (err) {
+          closedCommitPayload = JSON.parse(err.stdout)
+        }
+        assert.equal(closedCommitPayload.ok, false)
+        assert.equal(closedCommitPayload.code, 'PROCESS_RECORD_TARGET_CLOSED')
+        assert.equal(closedCommitPayload.committed, false)
+        assert.equal(closedCommitPayload.idempotencyKey, undefined)
+        assert.match(closedCommitPayload.error, /本地.*\.md/)
+        assert.deepEqual(readFileSync(mdPath), v3Md)
+        assert.equal(readFileSync(attPath, 'utf8'), 'log line 1\n')
+
+        // draft show still works on closed milestone with read permission!
+        const showWhileClosed = await dispatch(parseArgs([
+          'draft',
+          'show',
+          '--milestone-id',
+          milestone1,
+          '--session-id',
+          sharedSessionId,
+        ]))
+        assert.equal(showWhileClosed.found, true)
+        assert.equal(showWhileClosed.draftTranscriptSha256, sha256Hex(v3Md))
+      }
+      finally {
+        mockServer.stop()
       }
     })
   })
