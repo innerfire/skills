@@ -227,6 +227,9 @@ function parseFlags(argv) {
     else if (key === 'resource') flags.resources.push(value)
     else if (key === 'idempotency-key') flags.idempotencyKey = value
     else if (key === 'timeout-ms') {
+      if (!/^\d+$/.test(value)) {
+        throw fail('--timeout-ms 必须为正整数毫秒', 'invalid_input')
+      }
       const ms = Number.parseInt(value, 10)
       if (!Number.isSafeInteger(ms) || ms <= 0) {
         throw fail('--timeout-ms 必须为正整数毫秒', 'invalid_input')
@@ -1107,23 +1110,65 @@ async function upsertDraftReuseJson(args, target, sessionId, transcriptSha256, d
   })
 }
 
+function buildExplicitTargetFromSelector(selector) {
+  if (selector.targetType === 'schedule_milestone') {
+    return {
+      targetType: 'schedule_milestone',
+      parentScheduleId: selector.parentScheduleId,
+      scheduleSnapshotId: selector.scheduleSnapshotId,
+      milestoneId: selector.milestoneId,
+    }
+  }
+  return {
+    targetType: 'practice_milestone',
+    parentPracticeChecklistId: selector.parentPracticeChecklistId,
+    practiceTaskId: selector.practiceTaskId,
+    ...(selector.scheduleSnapshotId ? { scheduleSnapshotId: selector.scheduleSnapshotId } : {}),
+    milestoneId: selector.milestoneId,
+  }
+}
+
 async function cmdDraftShow(args) {
   assertNoUploadOnlyFlags(args, 'draft show')
   const selector = parseUploadTargetSelector(args)
   const sessionId = validateSessionId(args.sessionId)
   const requestTimeoutMs = resolveRequestTimeoutMs(args)
 
-  const { matched, target } = await fetchAuthoritativeTarget(args, selector, {
-    action: 'read',
-    requestTimeoutMs,
-  })
+  let matched = null
+  let target
+  try {
+    const resolved = await fetchAuthoritativeTarget(args, selector, {
+      action: 'read',
+      requestTimeoutMs,
+    })
+    matched = resolved.matched
+    target = resolved.target
+  }
+  catch (error) {
+    // /targets excludes completed schedules for students, while GET /drafts allows read access under completed targets.
+    if (error?.code === 'PROCESS_RECORD_TARGET_NOT_FOUND' && args.targetJson !== undefined) {
+      target = buildExplicitTargetFromSelector(selector)
+    }
+    else {
+      throw error
+    }
+  }
+
   const data = await fetchDraftDetail(args, target, sessionId, requestTimeoutMs)
 
   return {
     mode: 'draft_show',
     found: true,
     target,
-    milestone: toMilestoneSummary(matched),
+    milestone: matched
+      ? toMilestoneSummary(matched)
+      : {
+          milestoneId: target.milestoneId,
+          milestoneName: null,
+          derivedStatus: 'completed_or_unlisted',
+          isOpen: false,
+          allowedActions: ['read'],
+        },
     sessionId: data.sessionId || sessionId,
     sessionIdRef: data.sessionIdRef,
     lifecycleState: data.lifecycleState,
@@ -1391,7 +1436,15 @@ async function cmdUpload(args) {
   const draftDetail = await fetchDraftDetail(args, target, sessionId, requestTimeoutMs, {
     ignoreMissingEndpoint: true,
   })
-  const diffSummary = draftDetail?.diffSummary ?? null
+  const draftDetailMatchesUpsert = Boolean(
+    draftDetail
+    && draftDetail.draftId === draftData.draftId
+    && draftDetail.draftRevision === draftData.draftRevision,
+  )
+  const diffSummary = draftDetailMatchesUpsert ? draftDetail.diffSummary : null
+  const matchedLatestFormal = (diffSummary
+    ? !diffSummary.transcriptChanged
+    : Boolean(precheckData.transcriptMatched)) && !fallbackToMultipart
 
   if (!args.yes) {
     const transcriptAction = diffSummary
@@ -1412,13 +1465,13 @@ async function cmdUpload(args) {
       target,
       milestone: toMilestoneSummary(matched),
       sessionId,
-      ...(draftDetail?.lifecycleState ? { lifecycleState: draftDetail.lifecycleState } : {}),
+      ...(draftDetailMatchesUpsert && draftDetail?.lifecycleState ? { lifecycleState: draftDetail.lifecycleState } : {}),
       transcript: {
         sourcePath: transcript.sourcePath,
         fileName: transcript.fileName,
         byteLength: transcript.byteLength,
         sha256: transcript.sha256,
-        matchedLatestFormal: Boolean(precheckData.transcriptMatched),
+        matchedLatestFormal,
         uploadSkipped: transcriptUploadSkipped,
         fallbackToMultipart,
         action: transcriptAction,

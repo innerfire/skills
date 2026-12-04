@@ -742,6 +742,7 @@ function createMockProcessRecordServer(options = {}) {
   const sessionsByKey = new Map()
   const commitsByIdempotencyKey = new Map()
   const closedMilestones = new Set()
+  const completedSchedules = new Set()
   let closeNextCommitMilestoneId = null
   let forceTranscriptHashMismatchOnce = Boolean(options.forceTranscriptHashMismatchOnce)
   let delayNextCommitMs = 0
@@ -1041,6 +1042,7 @@ function createMockProcessRecordServer(options = {}) {
         const courseSchedules = targetType === 'practice_milestone'
           ? []
           : defaultCatalog.courseSchedules
+              .filter(schedule => !completedSchedules.has(schedule.scheduleId))
               .map((schedule) => {
                 const milestones = schedule.milestones.map(applyMilestoneOverride)
                 return {
@@ -1501,6 +1503,10 @@ function createMockProcessRecordServer(options = {}) {
     setMilestoneClosed(milestoneId, closed = true) {
       if (closed) closedMilestones.add(milestoneId)
       else closedMilestones.delete(milestoneId)
+    },
+    setScheduleCompleted(scheduleId, completed = true) {
+      if (completed) completedSchedules.add(scheduleId)
+      else completedSchedules.delete(scheduleId)
     },
     closeMilestoneOnNextCommit(milestoneId) {
       closeNextCommitMilestoneId = milestoneId
@@ -3080,6 +3086,7 @@ describe('if-student-process-recorder JSO-408 V5 resume, dual-dim dedup & draft 
           extra2,
         ]))
         assert.equal(fallbackRes.mode, 'preview')
+        assert.equal(fallbackRes.transcript.matchedLatestFormal, false)
         assert.equal(fallbackRes.transcript.uploadSkipped, false)
         assert.equal(fallbackRes.transcript.fallbackToMultipart, true)
         assert.equal(fallbackRes.draftTranscriptMode, 'uploaded')
@@ -3117,7 +3124,10 @@ describe('if-student-process-recorder JSO-408 V5 resume, dual-dim dedup & draft 
       const recordScript = join(dirname(dirname(fileURLToPath(import.meta.url))), 'scripts', 'record.mjs')
 
       try {
-        // 0. draft show / discard reject forbidden --submission-id & upload-only flags, and return 404 when no draft exists
+        // 0. draft show / discard reject forbidden --submission-id & upload-only flags, --timeout-ms rejects trailing chars, and return 404 when no draft exists
+        assert.throws(() => parseArgs(['upload', '--timeout-ms', '100ms']), {
+          code: 'invalid_input',
+        })
         assert.throws(() => parseArgs(['draft', 'show', '--submission-id', 'sub-1']), {
           code: 'PROCESS_RECORD_SUBMISSION_BINDING_FORBIDDEN',
         })
@@ -3411,6 +3421,37 @@ describe('if-student-process-recorder JSO-408 V5 resume, dual-dim dedup & draft 
         ]))
         assert.equal(showWhileClosed.found, true)
         assert.equal(showWhileClosed.draftTranscriptSha256, sha256Hex(v3Md))
+
+        // When schedule becomes completed (omitted from /targets), draft show with explicit --target JSON still succeeds,
+        // while incomplete --milestone-id selector fails safely with PROCESS_RECORD_TARGET_NOT_FOUND.
+        mockServer.setScheduleCompleted('01930000-0000-7000-8000-000000000101', true)
+        await assert.rejects(
+          () => dispatch(parseArgs([
+            'draft',
+            'show',
+            '--milestone-id',
+            milestone1,
+            '--session-id',
+            sharedSessionId,
+          ])),
+          { code: 'PROCESS_RECORD_TARGET_NOT_FOUND' },
+        )
+        const showOnCompleted = await dispatch(parseArgs([
+          'draft',
+          'show',
+          '--target',
+          JSON.stringify({
+            targetType: 'schedule_milestone',
+            parentScheduleId: '01930000-0000-7000-8000-000000000101',
+            scheduleSnapshotId: '01930000-0000-7000-8000-000000000102',
+            milestoneId: milestone1,
+          }),
+          '--session-id',
+          sharedSessionId,
+        ]))
+        assert.equal(showOnCompleted.found, true)
+        assert.equal(showOnCompleted.milestone.derivedStatus, 'completed_or_unlisted')
+        assert.equal(showOnCompleted.draftTranscriptSha256, sha256Hex(v3Md))
       }
       finally {
         mockServer.stop()
