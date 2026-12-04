@@ -613,7 +613,6 @@ function assertSafeFileName(rawName, label = 'fileName') {
   if (
     trimmed.includes('/')
     || trimmed.includes('\\')
-    || trimmed.includes('..')
     || WINDOWS_DRIVE_RE.test(trimmed)
   ) {
     throw fail(`服务端返回的 ${label} 疑似路径穿越或绝对路径（"${rawName}"），已拒绝落盘`, 'security')
@@ -1042,7 +1041,7 @@ async function cmdPull(args) {
     if (!Number.isSafeInteger(versionNo) || versionNo < 1) {
       throw fail(`资源 "${safeFileName}" 缺少有效的 versionNo`, 'protocol')
     }
-    const countKey = `${versionNo}:${safeFileName}`
+    const countKey = `${versionNo}:${safeFileName.toLowerCase()}`
     nameCountsByVersion.set(countKey, (nameCountsByVersion.get(countKey) || 0) + 1)
     return {
       ...item,
@@ -1056,9 +1055,7 @@ async function cmdPull(args) {
   const transcriptQuery = buildMilestoneClosureSearchParams(target)
   transcriptQuery.set('studentExternalId', studentExternalId)
   transcriptQuery.set('sessionId', sessionId)
-  if (args.transcriptVersion !== undefined) {
-    transcriptQuery.set('transcriptVersion', String(args.transcriptVersion))
-  }
+  transcriptQuery.set('transcriptVersion', String(args.transcriptVersion ?? detail.transcript.versionNo))
 
   const transcriptRes = await executeRawRequest({
     ...args,
@@ -1115,28 +1112,26 @@ async function cmdPull(args) {
     const transcriptRelPath = `transcript-v${detail.transcript.versionNo}.md`
     const transcriptLocalPath = await writeSafeOutputFile(outDirReal, transcriptRelPath, transcriptRes.bytes, createdPaths)
 
-    const usedRelPaths = new Set([transcriptRelPath])
+    const usedRelPaths = new Set([transcriptRelPath.toLowerCase()])
     const downloadCache = new Map()
     const downloadedResources = []
 
     for (let idx = 0; idx < validatedResources.length; idx++) {
       const resource = validatedResources[idx]
-      const countKey = `${resource.versionNo}:${resource.safeFileName}`
+      const countKey = `${resource.versionNo}:${resource.safeFileName.toLowerCase()}`
       const hasDuplicateName = (nameCountsByVersion.get(countKey) || 0) > 1
       let relPath = hasDuplicateName
         ? `files/v${resource.versionNo}/${resource.fileObjectId.slice(0, 8)}-${resource.safeFileName}`
         : `files/v${resource.versionNo}/${resource.safeFileName}`
-      if (usedRelPaths.has(relPath)) {
+      if (usedRelPaths.has(relPath.toLowerCase())) {
         relPath = `files/v${resource.versionNo}/${resource.fileObjectId.slice(0, 8)}-${idx + 1}-${resource.safeFileName}`
       }
-      usedRelPaths.add(relPath)
+      usedRelPaths.add(relPath.toLowerCase())
 
       const fileQuery = buildMilestoneClosureSearchParams(target)
       fileQuery.set('studentExternalId', studentExternalId)
       fileQuery.set('sessionId', sessionId)
-      if (args.resourceVersion !== undefined) {
-        fileQuery.set('resourceVersion', String(args.resourceVersion))
-      }
+      fileQuery.set('resourceVersion', String(args.resourceVersion ?? resource.versionNo))
       if (args.includeHistory !== undefined) {
         fileQuery.set('includeHistory', args.includeHistory ? 'true' : 'false')
       }

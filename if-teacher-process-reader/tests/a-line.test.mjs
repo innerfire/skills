@@ -737,6 +737,9 @@ function createTeacherProcessMockServer() {
   const FILE_REPORT_A = '0198bb5d-87f0-7000-8000-000000000305'
   const FILE_REPORT_B = '0198bb5d-87f0-7000-8000-000000000306'
   const FILE_PRACTICE_LOG = '0198bb5d-87f0-7000-8000-000000000307'
+  const FILE_README_UPPER = '0198bb5d-87f0-7000-8000-000000000308'
+  const FILE_README_LOWER = '0198bb5d-87f0-7000-8000-000000000309'
+  const FILE_DOUBLE_DOT = '0198bb5d-87f0-7000-8000-000000000310'
 
   const MD_V1 = Buffer.from('# Session 001 v1\n\nInitial draft committed.\nRefer: docs/diagram.png\n', 'utf8')
   const MD_V2 = Buffer.from('# Session 001 v2\n\nUpdated analysis with `diagram.png` and `report.md`.\n', 'utf8')
@@ -749,6 +752,9 @@ function createTeacherProcessMockServer() {
   const BYTES_REPORT_A = Buffer.from('# Report A', 'utf8')
   const BYTES_REPORT_B = Buffer.from('# Report B', 'utf8')
   const BYTES_PRACTICE_LOG = Buffer.from('practice run ok\n', 'utf8')
+  const BYTES_README_UPPER = Buffer.from('UPPERCASE README CONTENT', 'utf8')
+  const BYTES_README_LOWER = Buffer.from('lowercase readme content', 'utf8')
+  const BYTES_DOUBLE_DOT = Buffer.from('diff v1..v2 content', 'utf8')
 
   const m1Target = {
     targetType: 'schedule_milestone',
@@ -778,6 +784,9 @@ function createTeacherProcessMockServer() {
     [FILE_REPORT_A, { bytes: BYTES_REPORT_A, fileName: 'report.md', mimeType: 'text/markdown', versionNo: 1, isLatest: true, isActive: true }],
     [FILE_REPORT_B, { bytes: BYTES_REPORT_B, fileName: 'report.md', mimeType: 'text/markdown', versionNo: 1, isLatest: true, isActive: true }],
     [FILE_PRACTICE_LOG, { bytes: BYTES_PRACTICE_LOG, fileName: 'run.log', mimeType: 'text/plain', versionNo: 1, isLatest: true, isActive: true }],
+    [FILE_README_UPPER, { bytes: BYTES_README_UPPER, fileName: 'README.md', mimeType: 'text/markdown', versionNo: 1, isLatest: true, isActive: true }],
+    [FILE_README_LOWER, { bytes: BYTES_README_LOWER, fileName: 'readme.md', mimeType: 'text/markdown', versionNo: 1, isLatest: true, isActive: true }],
+    [FILE_DOUBLE_DOT, { bytes: BYTES_DOUBLE_DOT, fileName: 'v1..v2.diff', mimeType: 'text/plain', versionNo: 1, isLatest: true, isActive: true }],
   ])
 
   const resourcesAllStuA = [
@@ -869,6 +878,7 @@ function createTeacherProcessMockServer() {
     traversalResourceFileName: false,
     traversalRelativeNormalizedPath: false,
     requireReloginOnce: false,
+    requireRawReloginOnTranscript: false,
   }
 
   const server = createServer(async (req, res) => {
@@ -892,6 +902,17 @@ function createTeacherProcessMockServer() {
       return sendJson(res, 401, {
         code: 'AUTH_UNAUTHENTICATED',
         message: 'token expired',
+        traceId: '0198bb5d-87f0-7000-8000-000000000901',
+      })
+    }
+    if (
+      faultMode.requireRawReloginOnTranscript
+      && pathname.endsWith('/transcript')
+      && auth === `Bearer ${SECRET_TOKEN_1}`
+    ) {
+      return sendJson(res, 401, {
+        code: 'AUTH_UNAUTHENTICATED',
+        message: 'raw stream token expired',
         traceId: '0198bb5d-87f0-7000-8000-000000000901',
       })
     }
@@ -1268,6 +1289,96 @@ function createTeacherProcessMockServer() {
         })
       }
 
+      if (studentExternalId === 'org/stu-a' && sessionId === 'case-collision-001') {
+        return sendJson(res, 200, {
+          code: 'OK',
+          message: 'success',
+          data: {
+            schemaVersion: 1,
+            target: m1Target,
+            session: {
+              sessionIdRef: '0198bb5d-87f0-7000-8000-000000000503',
+              sessionId: 'case-collision-001',
+              sessionKey: 'ses-' + 'd'.repeat(32),
+              studentExternalId: 'org/stu-a',
+              studentDisplayNameSnapshot: '学生甲',
+              sourceType: 'skill_upload',
+              lifecycleState: 'published',
+              latestTranscriptVersionNo: 1,
+              latestTranscriptSha256: sha256(MD_V1),
+              activeResourceCount: 3,
+              activeResourceTotalBytes: BYTES_README_UPPER.byteLength + BYTES_README_LOWER.byteLength + BYTES_DOUBLE_DOT.byteLength,
+              commitRevision: 1,
+              lastCommittedAt: '2026-12-04T10:05:00.000Z',
+            },
+            transcript: {
+              id: '0198bb5d-87f0-7000-8000-000000000603',
+              versionNo: 1,
+              isLatest: true,
+              fileObjectId: '0198bb5d-87f0-7000-8000-000000000703',
+              contentSha256: sha256(MD_V1),
+              byteLength: MD_V1.byteLength,
+              commitRevision: 1,
+              committedAt: '2026-12-04T10:05:00.000Z',
+            },
+            transcriptVersions: [
+              {
+                id: '0198bb5d-87f0-7000-8000-000000000603',
+                versionNo: 1,
+                isLatest: true,
+                fileObjectId: '0198bb5d-87f0-7000-8000-000000000703',
+                contentSha256: sha256(MD_V1),
+                byteLength: MD_V1.byteLength,
+                commitRevision: 1,
+                committedAt: '2026-12-04T10:05:00.000Z',
+              },
+            ],
+            resources: [
+              {
+                id: '0198bb5d-87f0-7000-8000-000000000407',
+                sourcePath: 'a/README.md',
+                normalizedPath: 'a/README.md',
+                fileName: 'README.md',
+                versionNo: 1,
+                isLatest: true,
+                isActive: true,
+                fileObjectId: FILE_README_UPPER,
+                contentSha256: sha256(BYTES_README_UPPER),
+                mimeType: 'text/markdown',
+                fileSize: BYTES_README_UPPER.byteLength,
+              },
+              {
+                id: '0198bb5d-87f0-7000-8000-000000000408',
+                sourcePath: 'b/readme.md',
+                normalizedPath: 'b/readme.md',
+                fileName: 'readme.md',
+                versionNo: 1,
+                isLatest: true,
+                isActive: true,
+                fileObjectId: FILE_README_LOWER,
+                contentSha256: sha256(BYTES_README_LOWER),
+                mimeType: 'text/markdown',
+                fileSize: BYTES_README_LOWER.byteLength,
+              },
+              {
+                id: '0198bb5d-87f0-7000-8000-000000000410',
+                sourcePath: 'diffs/v1..v2.diff',
+                normalizedPath: 'diffs/v1..v2.diff',
+                fileName: 'v1..v2.diff',
+                versionNo: 1,
+                isLatest: true,
+                isActive: true,
+                fileObjectId: FILE_DOUBLE_DOT,
+                contentSha256: sha256(BYTES_DOUBLE_DOT),
+                mimeType: 'text/plain',
+                fileSize: BYTES_DOUBLE_DOT.byteLength,
+              },
+            ],
+          },
+          traceId: '0198bb5d-87f0-7000-8000-000000000912',
+        })
+      }
+
       if (studentExternalId !== 'org/stu-a' || sessionId !== 'agent/2026:001') {
         return sendJson(res, 404, {
           code: 'PROCESS_RECORD_TARGET_NOT_FOUND',
@@ -1393,7 +1504,7 @@ function createTeacherProcessMockServer() {
       assert.equal(reqUrl.searchParams.get('milestoneId'), MILESTONE_M1)
 
       const tv = reqUrl.searchParams.get('transcriptVersion') ? Number(reqUrl.searchParams.get('transcriptVersion')) : 2
-      const bytes = studentExternalId === 'org/stu-withdrawn'
+      const bytes = (studentExternalId === 'org/stu-withdrawn' || sessionId === 'case-collision-001')
         ? MD_V1
         : (tv === 1 ? MD_V1 : MD_V2)
       const expectedHash = sha256(bytes)
@@ -1579,6 +1690,9 @@ function createTeacherProcessMockServer() {
       FILE_NOTES_V1,
       FILE_LEGACY_INACTIVE,
       FILE_PRACTICE_LOG,
+      FILE_README_UPPER,
+      FILE_README_LOWER,
+      FILE_DOUBLE_DOT,
     },
     targets: {
       m1Target,
@@ -1596,6 +1710,9 @@ function createTeacherProcessMockServer() {
       BYTES_REPORT_A,
       BYTES_REPORT_B,
       BYTES_PRACTICE_LOG,
+      BYTES_README_UPPER,
+      BYTES_README_LOWER,
+      BYTES_DOUBLE_DOT,
     },
     async start() {
       await new Promise(resolveListen => server.listen(0, '127.0.0.1', resolveListen))
@@ -2103,8 +2220,9 @@ describe('if-teacher-process-reader JSO-409 read-only workflow', { concurrency: 
         assert.equal(existsSync(join(escapedOutside, 'v2')), false)
         assert.equal(existsSync(join(preExistingOut, 'transcript-v2.md')), false)
 
-        // 9. Raw request 401 retry once succeeds cleanly
-        mock.faultMode.requireReloginOnce = true
+        // 9. Raw stream (executeRawRequest) 401 retry once succeeds cleanly + case-insensitive collision guard
+        const reqOffset = mock.requests.length
+        mock.faultMode.requireRawReloginOnTranscript = true
         const retryDir = join(dir, 'raw-retry-out')
         const rawRetryRes = await dispatch({
           ...parseArgs([
@@ -2112,9 +2230,9 @@ describe('if-teacher-process-reader JSO-409 read-only workflow', { concurrency: 
             '--target',
             JSON.stringify(mock.targets.m1Target),
             '--student',
-            'org/stu-withdrawn',
+            'org/stu-a',
             '--session-id',
-            'dropped-stu-001',
+            'case-collision-001',
             '--out-dir',
             retryDir,
           ]),
@@ -2134,15 +2252,60 @@ describe('if-teacher-process-reader JSO-409 read-only workflow', { concurrency: 
           onPromptUrl: () => {},
         })
         assert.equal(rawRetryRes.transcript.verifiedSha256, true)
-        mock.faultMode.requireReloginOnce = false
 
-        // Also assert executeRawRequest returns bytes + headers directly
+        // Verify executeRawRequest itself received 401 on /transcript with SECRET_TOKEN_1 and retried once with SECRET_TOKEN_2
+        const transcriptCallsDuringRetry = mock.requests
+          .slice(reqOffset)
+          .filter(r => r.pathname.endsWith('/transcript'))
+        assert.equal(transcriptCallsDuringRetry.length, 2)
+        assert.equal(transcriptCallsDuringRetry[0].authorization, `Bearer ${SECRET_TOKEN_1}`)
+        assert.equal(transcriptCallsDuringRetry[1].authorization, `Bearer ${SECRET_TOKEN_2}`)
+        assert.equal((await getSession('xai-teacher-process')).accessToken, SECRET_TOKEN_2)
+
+        // Verify case-insensitive APFS/NTFS safe distinct paths for README.md vs readme.md + double-dot v1..v2.diff
+        const upperItem = rawRetryRes.resources.find(r => r.fileObjectId === mock.ids.FILE_README_UPPER)
+        const lowerItem = rawRetryRes.resources.find(r => r.fileObjectId === mock.ids.FILE_README_LOWER)
+        const doubleDotItem = rawRetryRes.resources.find(r => r.fileObjectId === mock.ids.FILE_DOUBLE_DOT)
+        assert.ok(upperItem && lowerItem && doubleDotItem)
+        assert.notEqual(upperItem.localPath.toLowerCase(), lowerItem.localPath.toLowerCase())
+        assert.equal(Buffer.compare(readFileSync(join(retryDir, upperItem.localPath)), mock.blobs.BYTES_README_UPPER), 0)
+        assert.equal(Buffer.compare(readFileSync(join(retryDir, lowerItem.localPath)), mock.blobs.BYTES_README_LOWER), 0)
+        assert.equal(Buffer.compare(readFileSync(join(retryDir, doubleDotItem.localPath)), mock.blobs.BYTES_DOUBLE_DOT), 0)
+        mock.faultMode.requireRawReloginOnTranscript = false
+
+        // Also test standalone executeRawRequest 401 -> clearSession -> loginProject -> retry 1x directly
+        await saveSession('xai-teacher-process', {
+          accessToken: SECRET_TOKEN_1,
+          expiresAt: Math.floor(Date.now() / 1000) + 3600,
+        })
+        mock.faultMode.requireRawReloginOnTranscript = true
+        const rawReqOffset = mock.requests.length
         const rawRes = await executeRawRequest({
           path: `/v1/teacher/process-records/milestones/${mock.ids.MILESTONE_M1}/transcript?targetType=schedule_milestone&parentScheduleId=${mock.ids.SCHEDULE_ID}&scheduleSnapshotId=${mock.ids.SNAPSHOT_ID}&milestoneId=${mock.ids.MILESTONE_M1}&studentExternalId=org%2Fstu-withdrawn&sessionId=dropped-stu-001`,
-          autoLogin: false,
+          fetchFn: async (url, init) => {
+            if (String(url) === 'http://127.0.0.1:8000/api/login/oauth/access_token') {
+              return jsonResponse({ access_token: SECRET_TOKEN_2, expires_in: 3600 })
+            }
+            return fetch(url, init)
+          },
+          openBrowserFn: async (authorizeUrl) => {
+            const parsed = new URL(authorizeUrl)
+            const cb = new URL(parsed.searchParams.get('redirect_uri'))
+            cb.searchParams.set('code', 'tch_raw_direct_code')
+            cb.searchParams.set('state', parsed.searchParams.get('state'))
+            await fetch(cb.toString())
+          },
+          onPromptUrl: () => {},
         })
+        const standaloneTranscriptCalls = mock.requests
+          .slice(rawReqOffset)
+          .filter(r => r.pathname.endsWith('/transcript'))
+        assert.equal(standaloneTranscriptCalls.length, 2)
+        assert.equal(standaloneTranscriptCalls[0].authorization, `Bearer ${SECRET_TOKEN_1}`)
+        assert.equal(standaloneTranscriptCalls[1].authorization, `Bearer ${SECRET_TOKEN_2}`)
         assert.equal(rawRes.headers.get('x-content-sha256'), sha256(mock.blobs.MD_V1))
         assert.equal(Buffer.compare(rawRes.bytes, mock.blobs.MD_V1), 0)
+        mock.faultMode.requireRawReloginOnTranscript = false
 
         // 10. Read-only & non-aggregation guardrails: help has zero write/delete commands and write verbs are rejected
         const helpOut = await dispatch(parseArgs(['--help']))
