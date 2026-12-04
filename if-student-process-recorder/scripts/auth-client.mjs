@@ -821,7 +821,11 @@ export function classifyApiError(status, body) {
   if (status === 403 || code === 'AUTH_FORBIDDEN' || code === 'STUDENT_GROUP_REQUIRED' || code === 'TEACHER_GROUP_REQUIRED') {
     return 'forbidden'
   }
-  if (status === 409 || code === 'COMMON_IDEMPOTENCY_CONFLICT') return 'idempotency_conflict'
+  if (code === 'COMMON_IDEMPOTENCY_IN_PROGRESS') return 'idempotency_in_progress'
+  if (code === 'COMMON_IDEMPOTENCY_CONFLICT') return 'idempotency_conflict'
+  if (code === 'COMMON_VERSION_MISMATCH') return 'version_mismatch'
+  if (typeof code === 'string' && code.startsWith('PROCESS_RECORD_')) return code
+  if (status === 409) return 'conflict'
   if (status === 413) return 'too_large'
   if (status === 400 || code === 'COMMON_INVALID_ARGUMENT') return 'invalid_input'
   if (status >= 500 || code === 'COMMON_INTERNAL_ERROR') return 'internal'
@@ -848,16 +852,31 @@ export function buildBearerHeaders(accessToken, customHeaders = {}, body = undef
   return headers
 }
 
-async function performFetch(url, { method, accessToken, customHeaders, body, fetchImpl, signal }) {
+function buildAttemptSignal(requestTimeoutMs, externalSignal) {
+  const signals = []
+  if (externalSignal) signals.push(externalSignal)
+  if (Number.isSafeInteger(requestTimeoutMs) && requestTimeoutMs > 0) {
+    signals.push(AbortSignal.timeout(requestTimeoutMs))
+  }
+  if (signals.length === 0) return undefined
+  if (signals.length === 1) return signals[0]
+  return AbortSignal.any(signals)
+}
+
+async function performFetch(url, { method, accessToken, customHeaders, body, fetchImpl, signal, requestTimeoutMs }) {
+  const resolvedBody = typeof body === 'function' ? body() : body
+  const attemptSignal = buildAttemptSignal(requestTimeoutMs, signal)
   let response
+  let text
   try {
     response = await fetchImpl(url, {
       method,
-      headers: buildBearerHeaders(accessToken, customHeaders, body),
+      headers: buildBearerHeaders(accessToken, customHeaders, resolvedBody),
       credentials: 'omit',
-      body,
-      ...(signal ? { signal } : {}),
+      body: resolvedBody,
+      ...(attemptSignal ? { signal: attemptSignal } : {}),
     })
+    text = await response.text()
   }
   catch (error) {
     if (error?.name === 'TimeoutError' || error?.name === 'AbortError') {
@@ -866,7 +885,6 @@ async function performFetch(url, { method, accessToken, customHeaders, body, fet
     throw fail('无法连接过程记录服务端接口', 'unreachable')
   }
 
-  const text = await response.text()
   let json = null
   if (text) {
     try {
@@ -901,6 +919,7 @@ export async function executeRequest(options = {}) {
   const fetchImpl = options.fetchFn || globalThis.fetch
   const autoLogin = options.autoLogin !== false
   const signal = options.signal
+  const requestTimeoutMs = options.requestTimeoutMs
   let session = await getSession(cfg.projectKey, options.baseDir)
 
   if (!session || isSessionExpired(session)) {
@@ -920,6 +939,7 @@ export async function executeRequest(options = {}) {
     body: options.body,
     fetchImpl,
     signal,
+    requestTimeoutMs,
   })
 
   if (attempt.response.status === 401) {
@@ -935,6 +955,7 @@ export async function executeRequest(options = {}) {
       body: options.body,
       fetchImpl,
       signal,
+      requestTimeoutMs,
     })
     if (attempt.response.status === 401) {
       await clearSession(cfg.projectKey, options.baseDir)

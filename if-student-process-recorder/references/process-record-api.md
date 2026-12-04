@@ -58,5 +58,12 @@
 - `PROCESS_RECORD_FILE_TOO_LARGE`：`.md` 超过 `10 MiB` 或单附件超过 `50 MiB`。
 - `PROCESS_RECORD_FILE_TYPE_FORBIDDEN`：`.md` 扩展名非法、非 UTF-8 或含二进制/空字节载荷。
 - `PROCESS_RECORD_CONFLICTING_PATH_IN_REQUEST`：同次上传内规范化路径相同但内容 SHA-256 冲突。
-- `COMMON_IDEMPOTENCY_CONFLICT`：复用已绑定其他参数的 `--idempotency-key`。
-- `timeout` / `unreachable`：`--yes` 提交超时或网络失败时保留全部本地文件并输出 `Idempotency-Key` 供幂等重试。
+- `COMMON_IDEMPOTENCY_CONFLICT` / `idempotency_conflict`：复用已绑定其他参数的 `--idempotency-key`。
+- `idempotency_in_progress`：服务端正在处理同 `Idempotency-Key` 提交（`COMMON_IDEMPOTENCY_IN_PROGRESS`），可保留本地文件并持同 key 重试。
+- `version_mismatch` / `PROCESS_RECORD_DRAFT_NOT_FOUND`：草稿版本不匹配或草稿缺失（终态 4xx 拒绝，清理失效待提交缓存）。
+- `timeout` / `unreachable`：`--yes` 提交超时或网络失败时保留全部本地文件并输出 `Idempotency-Key` 供幂等重试（可用 `--timeout-ms <ms>` 或 `XAI_STUDENT_PROCESS_TIMEOUT_MS` 控制单次 HTTP 请求超时）。
+
+### `upload` 附件传参
+
+- `--attachment <path>`（可重复）：读取本地真实文件并以其路径作为真实 `sourcePath`。
+- `--resource '{"localPath":"...","sourcePath":"..."}'`（可重复）：显式指定已存在的本地文件 `localPath` 与记录中的真实 `sourcePath`；`localPath` 必须指向真实文件，禁止伪造路径。

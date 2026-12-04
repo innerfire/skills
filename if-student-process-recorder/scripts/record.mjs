@@ -23,6 +23,7 @@ import {
 } from './auth-client.mjs'
 import {
   deduplicateProcessRecordAttachments,
+  extractProcessRecordFileName,
   hasNoControlChars,
   normalizeProcessRecordPath,
 } from './path-normalizer.mjs'
@@ -109,7 +110,7 @@ node record.mjs login [--url <cmsOrigin>] [--casdoor <casdoorOrigin>] [--client-
 node record.mjs whoami [--no-login] [--no-open] [--json]
 node record.mjs logout [--json]
 node record.mjs targets list [--only-open] [--target-type all|schedule_milestone|practice_milestone] [--no-login] [--no-open] [--json]
-node record.mjs upload (--target <json> | [--target-type schedule_milestone|practice_milestone] --milestone-id <uuid> [--schedule-id <uuid>] [--snapshot-id <uuid>] [--practice-checklist-id <uuid>] [--practice-task-id <uuid>]) --session-id <id> --transcript <path.md> [--attachment <path> ...] [--idempotency-key <key>] [--yes] [--json]
+node record.mjs upload (--target <json> | [--target-type schedule_milestone|practice_milestone] --milestone-id <uuid> [--schedule-id <uuid>] [--snapshot-id <uuid>] [--practice-checklist-id <uuid>] [--practice-task-id <uuid>]) --session-id <id> --transcript <path.md> [--attachment <path> ...] [--resource '{"localPath":"...","sourcePath":"..."}' ...] [--idempotency-key <key>] [--timeout-ms <ms>] [--yes] [--json]
 
 说明：
 - 凭据按角色独立存放于 ~/.config/innerfire-auth-cli/projects/xai-student-process/session.json (0600)
@@ -144,7 +145,7 @@ function assertNoForbiddenKeysInValue(value, seen = new Set()) {
   }
 }
 
-function parseFlags(argv, commandContext = '') {
+function parseFlags(argv) {
   const flags = {
     attachments: [],
     resources: [],
@@ -220,23 +221,15 @@ function parseFlags(argv, commandContext = '') {
     else if (key === 'attachment') flags.attachments.push(value)
     else if (key === 'resource') flags.resources.push(value)
     else if (key === 'idempotency-key') flags.idempotencyKey = value
-    else if (key === 'draft-id') flags.draftId = value
-    else if (key === 'draft-revision') {
-      const rev = Number.parseInt(value, 10)
-      if (!Number.isSafeInteger(rev) || rev < 1 || String(rev) !== value.trim()) {
-        throw fail('--draft-revision 必须为正整数', 'invalid_input')
-      }
-      flags.draftRevision = rev
-    }
     else if (key === 'timeout-ms') {
       const ms = Number.parseInt(value, 10)
       if (!Number.isSafeInteger(ms) || ms <= 0) {
         throw fail('--timeout-ms 必须为正整数毫秒', 'invalid_input')
       }
-      flags.timeoutMs = ms
+      flags.requestTimeoutMs = ms
     }
     else {
-      throw fail(`无法识别参数 --${key}`, commandContext ? 'invalid_input' : 'invalid_input')
+      throw fail(`无法识别参数 --${key}`, 'invalid_input')
     }
   }
   return flags
@@ -248,17 +241,17 @@ export function parseArgs(argv = []) {
   }
   const [command, sub, ...rest] = argv
   if (command === 'config') {
-    if (sub === 'set') return { command: 'config-set', ...parseFlags(rest, 'config-set') }
-    return { command: 'config', ...parseFlags(argv.slice(1), 'config') }
+    if (sub === 'set') return { command: 'config-set', ...parseFlags(rest) }
+    return { command: 'config', ...parseFlags(argv.slice(1)) }
   }
-  if (command === 'login') return { command: 'login', ...parseFlags(argv.slice(1), 'login') }
-  if (command === 'whoami') return { command: 'whoami', ...parseFlags(argv.slice(1), 'whoami') }
-  if (command === 'logout') return { command: 'logout', ...parseFlags(argv.slice(1), 'logout') }
+  if (command === 'login') return { command: 'login', ...parseFlags(argv.slice(1)) }
+  if (command === 'whoami') return { command: 'whoami', ...parseFlags(argv.slice(1)) }
+  if (command === 'logout') return { command: 'logout', ...parseFlags(argv.slice(1)) }
   if (command === 'targets') {
-    if (sub === 'list') return { command: 'targets-list', ...parseFlags(rest, 'targets-list') }
+    if (sub === 'list') return { command: 'targets-list', ...parseFlags(rest) }
     throw fail(`未知 targets 子命令 ${sub || ''}`.trim(), 'invalid_input')
   }
-  if (command === 'upload') return { command: 'upload', ...parseFlags(argv.slice(1), 'upload') }
+  if (command === 'upload') return { command: 'upload', ...parseFlags(argv.slice(1)) }
   throw fail(`未知命令 ${command || ''}`.trim(), 'invalid_input')
 }
 
@@ -340,6 +333,12 @@ async function readAndValidateTranscript(rawPath) {
   if (!TRANSCRIPT_EXTENSIONS.has(ext)) {
     throw fail('过程记录正文仅支持 .md 或 .markdown 文件', 'PROCESS_RECORD_FILE_TYPE_FORBIDDEN')
   }
+  if (fileStat.size <= 0) {
+    throw fail('过程记录 .md 文件内容不能为空', 'invalid_input')
+  }
+  if (fileStat.size > MAX_TRANSCRIPT_BYTES) {
+    throw fail(`过程记录 .md 大小超出上限（最大 ${MAX_TRANSCRIPT_BYTES} 字节）`, 'PROCESS_RECORD_FILE_TOO_LARGE')
+  }
 
   const bytes = await readFile(resolvedPath)
   if (bytes.byteLength <= 0) {
@@ -370,10 +369,11 @@ async function readAndDeduplicateAttachments(rawAttachments = [], rawResources =
       throw fail('附件路径不能为空', 'invalid_input')
     }
     const sourcePath = item.trim()
-    normalizeProcessRecordPath(sourcePath)
+    const normalizedPath = normalizeProcessRecordPath(sourcePath)
     collected.push({
       localPath: resolve(sourcePath),
       sourcePath,
+      normalizedFileName: extractProcessRecordFileName(normalizedPath),
     })
   }
 
@@ -396,10 +396,11 @@ async function readAndDeduplicateAttachments(rawAttachments = [], rawResources =
     if (!localPathRaw || !sourcePathRaw) {
       throw fail('--resource 必须包含有效的 localPath 与真实 sourcePath', 'invalid_input')
     }
-    normalizeProcessRecordPath(sourcePathRaw)
+    const normalizedPath = normalizeProcessRecordPath(sourcePathRaw)
     collected.push({
       localPath: resolve(localPathRaw),
       sourcePath: sourcePathRaw,
+      normalizedFileName: extractProcessRecordFileName(normalizedPath),
     })
   }
 
@@ -415,6 +416,15 @@ async function readAndDeduplicateAttachments(rawAttachments = [], rawResources =
     if (!fileStat.isFile()) {
       throw fail(`附件路径不是普通文件: ${item.sourcePath}`, 'invalid_input')
     }
+    if (fileStat.size <= 0) {
+      throw fail(`附件内容不能为空: ${item.sourcePath}`, 'invalid_input')
+    }
+    if (fileStat.size > MAX_SINGLE_ATTACHMENT_BYTES) {
+      throw fail(
+        `单个附件大小超出上限（最大 ${MAX_SINGLE_ATTACHMENT_BYTES} 字节）: ${item.sourcePath}`,
+        'PROCESS_RECORD_FILE_TOO_LARGE',
+      )
+    }
     const bytes = await readFile(item.localPath)
     if (bytes.byteLength <= 0) {
       throw fail(`附件内容不能为空: ${item.sourcePath}`, 'invalid_input')
@@ -425,7 +435,7 @@ async function readAndDeduplicateAttachments(rawAttachments = [], rawResources =
         'PROCESS_RECORD_FILE_TOO_LARGE',
       )
     }
-    const ext = extname(basename(item.localPath)).toLowerCase()
+    const ext = extname(item.normalizedFileName).toLowerCase()
     const mimeType = MIME_BY_EXT[ext] || 'application/octet-stream'
     loadedItems.push({
       localPath: item.localPath,
@@ -438,6 +448,14 @@ async function readAndDeduplicateAttachments(rawAttachments = [], rawResources =
   }
 
   return deduplicateProcessRecordAttachments(loadedItems)
+}
+
+function readOptionalNonEmptyId(value, label) {
+  if (value === undefined) return undefined
+  if (typeof value !== 'string' || !value.trim()) {
+    throw fail(`${label} 必须为非空字符串`, 'PROCESS_RECORD_TARGET_INVALID')
+  }
+  return value.trim()
 }
 
 function parseUploadTargetSelector(args) {
@@ -460,19 +478,26 @@ function parseUploadTargetSelector(args) {
       throw fail('--target 必须为 JSON 对象', 'PROCESS_RECORD_TARGET_INVALID')
     }
     assertNoForbiddenKeysInValue(parsedJsonTarget)
-  }
 
-  const rawTargetType = parsedJsonTarget?.targetType ?? args.targetType
-  if (rawTargetType !== undefined) {
-    if (!TARGET_TYPES_FOR_UPLOAD.has(String(rawTargetType))) {
+    const hasDecomposedFlags = [
+      args.targetType,
+      args.milestoneId,
+      args.parentScheduleId,
+      args.scheduleSnapshotId,
+      args.parentPracticeChecklistId,
+      args.practiceTaskId,
+    ].some(v => v !== undefined)
+    if (hasDecomposedFlags) {
+      throw fail('不能同时传入 --target JSON 与分解目标参数，请二选一', 'PROCESS_RECORD_TARGET_INVALID')
+    }
+
+    if (typeof parsedJsonTarget.targetType !== 'string' || !TARGET_TYPES_FOR_UPLOAD.has(parsedJsonTarget.targetType)) {
       throw fail(
-        `过程记录仅支持绑定 schedule_milestone 或 practice_milestone，禁止绑定 "${rawTargetType}"`,
+        `过程记录 --target.targetType 必须为 schedule_milestone 或 practice_milestone，禁止绑定 "${String(parsedJsonTarget.targetType)}"`,
         'PROCESS_RECORD_TARGET_INVALID',
       )
     }
-  }
 
-  if (parsedJsonTarget) {
     const allowedTargetKeys = parsedJsonTarget.targetType === 'schedule_milestone'
       ? new Set(['targetType', 'parentScheduleId', 'scheduleSnapshotId', 'milestoneId'])
       : new Set(['targetType', 'parentPracticeChecklistId', 'practiceTaskId', 'scheduleSnapshotId', 'milestoneId'])
@@ -481,28 +506,46 @@ function parseUploadTargetSelector(args) {
         throw fail(`--target 包含非法的目标字段 "${key}"`, 'PROCESS_RECORD_TARGET_INVALID')
       }
     }
-  }
 
-  const selector = {
-    targetType: rawTargetType || undefined,
-    milestoneId: parsedJsonTarget?.milestoneId ?? args.milestoneId,
-    parentScheduleId: parsedJsonTarget?.parentScheduleId ?? args.parentScheduleId,
-    scheduleSnapshotId: parsedJsonTarget?.scheduleSnapshotId ?? args.scheduleSnapshotId,
-    parentPracticeChecklistId: parsedJsonTarget?.parentPracticeChecklistId ?? args.parentPracticeChecklistId,
-    practiceTaskId: parsedJsonTarget?.practiceTaskId ?? args.practiceTaskId,
-  }
+    const selector = {
+      targetType: parsedJsonTarget.targetType,
+      milestoneId: readOptionalNonEmptyId(parsedJsonTarget.milestoneId, 'target.milestoneId'),
+      parentScheduleId: readOptionalNonEmptyId(parsedJsonTarget.parentScheduleId, 'target.parentScheduleId'),
+      scheduleSnapshotId: readOptionalNonEmptyId(parsedJsonTarget.scheduleSnapshotId, 'target.scheduleSnapshotId'),
+      parentPracticeChecklistId: readOptionalNonEmptyId(
+        parsedJsonTarget.parentPracticeChecklistId,
+        'target.parentPracticeChecklistId',
+      ),
+      practiceTaskId: readOptionalNonEmptyId(parsedJsonTarget.practiceTaskId, 'target.practiceTaskId'),
+    }
 
-  if (parsedJsonTarget) {
-    if (parsedJsonTarget.targetType === 'schedule_milestone') {
+    if (selector.targetType === 'schedule_milestone') {
       if (!selector.parentScheduleId || !selector.scheduleSnapshotId || !selector.milestoneId) {
         throw fail('schedule_milestone --target 缺少必需字段 parentScheduleId / scheduleSnapshotId / milestoneId', 'PROCESS_RECORD_TARGET_INVALID')
       }
     }
-    else if (parsedJsonTarget.targetType === 'practice_milestone') {
-      if (!selector.parentPracticeChecklistId || !selector.practiceTaskId || !selector.milestoneId) {
-        throw fail('practice_milestone --target 缺少必需字段 parentPracticeChecklistId / practiceTaskId / milestoneId', 'PROCESS_RECORD_TARGET_INVALID')
-      }
+    else if (!selector.parentPracticeChecklistId || !selector.practiceTaskId || !selector.milestoneId) {
+      throw fail('practice_milestone --target 缺少必需字段 parentPracticeChecklistId / practiceTaskId / milestoneId', 'PROCESS_RECORD_TARGET_INVALID')
     }
+    return selector
+  }
+
+  if (args.targetType !== undefined) {
+    if (typeof args.targetType !== 'string' || !TARGET_TYPES_FOR_UPLOAD.has(args.targetType)) {
+      throw fail(
+        `过程记录仅支持绑定 schedule_milestone 或 practice_milestone，禁止绑定 "${String(args.targetType)}"`,
+        'PROCESS_RECORD_TARGET_INVALID',
+      )
+    }
+  }
+
+  const selector = {
+    targetType: args.targetType || undefined,
+    milestoneId: readOptionalNonEmptyId(args.milestoneId, '--milestone-id'),
+    parentScheduleId: readOptionalNonEmptyId(args.parentScheduleId, '--schedule-id'),
+    scheduleSnapshotId: readOptionalNonEmptyId(args.scheduleSnapshotId, '--snapshot-id'),
+    parentPracticeChecklistId: readOptionalNonEmptyId(args.parentPracticeChecklistId, '--practice-checklist-id'),
+    practiceTaskId: readOptionalNonEmptyId(args.practiceTaskId, '--practice-task-id'),
   }
 
   if (!selector.milestoneId) {
@@ -549,10 +592,10 @@ function flattenTargetsCatalog(data) {
         milestoneName: milestone.milestoneName ?? '',
         scheduleName: schedule.scheduleName ?? '',
         derivedStatus: schedule.derivedStatus ?? '',
-        chapterOpen: milestone.chapterOpen !== false,
-        milestoneOpen: milestone.milestoneOpen !== false,
+        chapterOpen: milestone.chapterOpen === true,
+        milestoneOpen: milestone.milestoneOpen === true,
         taskOpen: true,
-        isOpen: Boolean(milestone.isOpen),
+        isOpen: milestone.isOpen === true,
         allowedActions: Array.isArray(milestone.allowedActions) ? milestone.allowedActions : [],
       })
     }
@@ -589,10 +632,10 @@ function flattenTargetsCatalog(data) {
           checklistDerivedStatus: checklistStatus,
           subScheduleDerivedStatus: subStatus,
           derivedStatus,
-          chapterOpen: milestone.chapterOpen !== false,
-          milestoneOpen: milestone.milestoneOpen !== false,
-          taskOpen: task.taskOpen !== false,
-          isOpen: Boolean(milestone.isOpen && task.taskOpen !== false),
+          chapterOpen: milestone.chapterOpen === true,
+          milestoneOpen: milestone.milestoneOpen === true,
+          taskOpen: task.taskOpen === true,
+          isOpen: milestone.isOpen === true && task.taskOpen === true,
           allowedActions: Array.isArray(milestone.allowedActions) ? milestone.allowedActions : [],
         })
       }
@@ -697,12 +740,12 @@ async function removePendingCommit(projectDir, idempotencyKey) {
   }
 }
 
-function resolveRequestSignal(args) {
-  const rawTimeout = args.timeoutMs ?? process.env.XAI_STUDENT_PROCESS_TIMEOUT_MS
+function resolveRequestTimeoutMs(args) {
+  const rawTimeout = args.requestTimeoutMs ?? process.env.XAI_STUDENT_PROCESS_TIMEOUT_MS
   if (rawTimeout === undefined || rawTimeout === '') return undefined
   const ms = Number(rawTimeout)
   if (Number.isSafeInteger(ms) && ms > 0) {
-    return AbortSignal.timeout(ms)
+    return ms
   }
   return undefined
 }
@@ -809,7 +852,7 @@ async function cmdTargetsList(args) {
     method: 'GET',
     path: `/v1/student/process-records/targets?${query.toString()}`,
     autoLogin: !args.noLogin,
-    signal: resolveRequestSignal(args),
+    requestTimeoutMs: resolveRequestTimeoutMs(args),
   })
 
   const data = res.data || {}
@@ -824,7 +867,7 @@ async function cmdTargetsList(args) {
     const milestones = Array.isArray(schedule?.milestones) ? schedule.milestones : []
     totalMilestones += milestones.length
     for (const m of milestones) {
-      if (schedule?.derivedStatus === 'learning' && m?.isOpen && m?.allowedActions?.includes('write')) {
+      if (schedule?.derivedStatus === 'learning' && m?.isOpen === true && m?.allowedActions?.includes('write')) {
         openWritableMilestones += 1
       }
     }
@@ -839,8 +882,8 @@ async function cmdTargetsList(args) {
         if (
           checklist?.derivedStatus === 'learning'
           && task?.subScheduleDerivedStatus === 'learning'
-          && task?.taskOpen !== false
-          && m?.isOpen
+          && task?.taskOpen === true
+          && m?.isOpen === true
           && m?.allowedActions?.includes('write')
         ) {
           openWritableMilestones += 1
@@ -866,9 +909,37 @@ async function cmdTargetsList(args) {
   }
 }
 
+function selectorMatchesPendingTarget(selector, pendingTarget) {
+  if (!pendingTarget || typeof pendingTarget !== 'object') return false
+  if (selector.targetType && selector.targetType !== pendingTarget.targetType) return false
+  if (selector.milestoneId && selector.milestoneId !== pendingTarget.milestoneId) return false
+  if (selector.parentScheduleId && selector.parentScheduleId !== pendingTarget.parentScheduleId) return false
+  if (selector.scheduleSnapshotId && selector.scheduleSnapshotId !== pendingTarget.scheduleSnapshotId) return false
+  if (selector.parentPracticeChecklistId && selector.parentPracticeChecklistId !== pendingTarget.parentPracticeChecklistId) return false
+  if (selector.practiceTaskId && selector.practiceTaskId !== pendingTarget.practiceTaskId) return false
+  return true
+}
+
+function isRetryableCommitError(error) {
+  const code = error?.code
+  const serverCode = error?.details?.serverCode
+  const status = error?.details?.status
+  return (
+    code === 'timeout'
+    || code === 'unreachable'
+    || code === 'internal'
+    || code === 'idempotency_in_progress'
+    || code === 'unauthenticated'
+    || code === 'protocol'
+    || serverCode === 'COMMON_IDEMPOTENCY_IN_PROGRESS'
+    || (typeof status === 'number' && status >= 500)
+  )
+}
+
 async function cmdUpload(args) {
   const selector = parseUploadTargetSelector(args)
   const sessionId = validateSessionId(args.sessionId)
+  const requestTimeoutMs = resolveRequestTimeoutMs(args)
 
   let explicitIdempotencyKey
   if (args.idempotencyKey !== undefined) {
@@ -877,6 +948,39 @@ async function cmdUpload(args) {
 
   const transcript = await readAndValidateTranscript(args.transcriptPath)
   const deduped = await readAndDeduplicateAttachments(args.attachments, args.resources)
+  const sortedResourcesForFingerprint = [...deduped.entries]
+    .sort((a, b) => (a.normalizedPath < b.normalizedPath ? -1 : a.normalizedPath > b.normalizedPath ? 1 : 0))
+    .map(entry => ({
+      normalizedPath: entry.normalizedPath,
+      contentSha256: entry.contentSha256,
+    }))
+  const resourcesFingerprint = sha256Hex(Buffer.from(canonicalJson(sortedResourcesForFingerprint), 'utf8'))
+
+  if (args.yes && explicitIdempotencyKey) {
+    const cfg = await loadRuntimeConfig(args)
+    const pending = await readPendingCommit(cfg.projectDir, explicitIdempotencyKey)
+    if (pending) {
+      if (
+        !selectorMatchesPendingTarget(selector, pending.commitBody?.target)
+        || pending.sessionId !== sessionId
+        || pending.transcriptSha256 !== transcript.sha256
+        || pending.resourcesFingerprint !== resourcesFingerprint
+      ) {
+        throw fail(
+          `Idempotency-Key "${explicitIdempotencyKey}" 已绑定其他提交参数，禁止复用以避免幂等冲突`,
+          'COMMON_IDEMPOTENCY_CONFLICT',
+        )
+      }
+      return await executeCommitRequest(
+        args,
+        cfg,
+        explicitIdempotencyKey,
+        pending.commitBody.target,
+        pending.commitBody,
+        requestTimeoutMs,
+      )
+    }
+  }
 
   const targetListQuery = new URLSearchParams({
     onlyOpen: 'false',
@@ -887,48 +991,13 @@ async function cmdUpload(args) {
     method: 'GET',
     path: `/v1/student/process-records/targets?${targetListQuery.toString()}`,
     autoLogin: !args.noLogin,
-    signal: resolveRequestSignal(args),
+    requestTimeoutMs,
   })
 
   const matched = resolveAuthoritativeTarget(targetsRes.data, selector)
   const target = matched.target
   const cfg = targetsRes.config
   const targetFingerprint = canonicalJson(target)
-  const resourcesFingerprint = sha256Hex(Buffer.from(canonicalJson(
-    deduped.entries.map(entry => ({
-      normalizedPath: entry.normalizedPath,
-      contentSha256: entry.contentSha256,
-    })),
-  ), 'utf8'))
-
-  if (args.yes && explicitIdempotencyKey) {
-    const pending = await readPendingCommit(cfg.projectDir, explicitIdempotencyKey)
-    if (pending) {
-      if (
-        pending.targetFingerprint !== targetFingerprint
-        || pending.sessionId !== sessionId
-        || pending.transcriptSha256 !== transcript.sha256
-        || pending.resourcesFingerprint !== resourcesFingerprint
-      ) {
-        throw fail(
-          `Idempotency-Key "${explicitIdempotencyKey}" 已绑定其他提交参数，禁止复用以避免幂等冲突`,
-          'COMMON_IDEMPOTENCY_CONFLICT',
-        )
-      }
-      return await executeCommitRequest(args, cfg, explicitIdempotencyKey, target, pending.commitBody)
-    }
-  }
-
-  if (args.yes && args.draftId && args.draftRevision !== undefined && explicitIdempotencyKey) {
-    const commitBody = {
-      target,
-      sessionId,
-      draftId: args.draftId,
-      expectedDraftRevision: args.draftRevision,
-      expectedTranscriptSha256: transcript.sha256,
-    }
-    return await executeCommitRequest(args, cfg, explicitIdempotencyKey, target, commitBody)
-  }
 
   const precheckRes = await executeRequest({
     ...args,
@@ -941,7 +1010,7 @@ async function cmdUpload(args) {
       attachmentSha256s: deduped.uniqueSha256s,
     }),
     autoLogin: !args.noLogin,
-    signal: resolveRequestSignal(args),
+    requestTimeoutMs,
   })
 
   const precheckData = precheckRes.data || {}
@@ -969,24 +1038,31 @@ async function cmdUpload(args) {
     const fileItem = uniqueFileBySha.get(sha)
     if (!fileItem) continue
 
-    const form = new FormData()
-    form.append('target', JSON.stringify(target))
-    form.append('sessionId', sessionId)
-    form.append('file', new Blob([fileItem.bytes], { type: fileItem.mimeType }), fileItem.fileName)
-
     const uploadRes = await executeRequest({
       ...args,
       method: 'POST',
       path: '/v1/student/process-records/files',
-      body: form,
+      body: () => {
+        const form = new FormData()
+        form.append('target', JSON.stringify(target))
+        form.append('sessionId', sessionId)
+        form.append('file', new Blob([fileItem.bytes], { type: fileItem.mimeType }), fileItem.fileName)
+        return form
+      },
       autoLogin: !args.noLogin,
-      signal: resolveRequestSignal(args),
+      requestTimeoutMs,
     })
     const uploadedData = uploadRes.data || {}
-    if (!uploadedData.fileObjectId) {
+    if (typeof uploadedData.fileObjectId !== 'string' || !uploadedData.fileObjectId) {
       throw fail(`附件 "${fileItem.sourcePath}" 上传响应缺少 fileObjectId`, 'protocol')
     }
-    fileObjectBySha.set(sha, String(uploadedData.fileObjectId))
+    if (
+      typeof uploadedData.contentSha256 !== 'string'
+      || uploadedData.contentSha256.trim().toLowerCase() !== sha
+    ) {
+      throw fail(`附件 "${fileItem.sourcePath}" 上传响应 SHA-256 与本地不一致`, 'protocol')
+    }
+    fileObjectBySha.set(sha, uploadedData.fileObjectId)
     uploadedFileCount += 1
   }
 
@@ -1002,24 +1078,36 @@ async function cmdUpload(args) {
     }
   })
 
-  const draftForm = new FormData()
-  draftForm.append('metadata', JSON.stringify({
-    target,
-    sessionId,
-    resources: draftResources,
-  }))
-  draftForm.append('file', new Blob([transcript.bytes], { type: 'text/markdown' }), transcript.fileName)
-
   const draftRes = await executeRequest({
     ...args,
     method: 'PUT',
     path: '/v1/student/process-records/drafts',
-    body: draftForm,
+    body: () => {
+      const draftForm = new FormData()
+      draftForm.append('metadata', JSON.stringify({
+        target,
+        sessionId,
+        resources: draftResources,
+      }))
+      draftForm.append('file', new Blob([transcript.bytes], { type: 'text/markdown' }), transcript.fileName)
+      return draftForm
+    },
     autoLogin: !args.noLogin,
-    signal: resolveRequestSignal(args),
+    requestTimeoutMs,
   })
 
   const draftData = draftRes.data || {}
+  if (
+    typeof draftData.draftId !== 'string'
+    || !draftData.draftId
+    || !Number.isSafeInteger(draftData.draftRevision)
+    || draftData.draftRevision < 1
+    || typeof draftData.draftTranscriptSha256 !== 'string'
+    || draftData.draftTranscriptSha256.trim().toLowerCase() !== transcript.sha256
+  ) {
+    throw fail('服务端草稿响应无效或正文 SHA-256 与本地 .md 不一致', 'protocol')
+  }
+
   if (!args.yes) {
     return {
       mode: 'preview',
@@ -1075,10 +1163,10 @@ async function cmdUpload(args) {
     createdAt: new Date().toISOString(),
   })
 
-  return await executeCommitRequest(args, cfg, idempotencyKey, target, commitBody)
+  return await executeCommitRequest(args, cfg, idempotencyKey, target, commitBody, requestTimeoutMs)
 }
 
-async function executeCommitRequest(args, cfg, idempotencyKey, target, commitBody) {
+async function executeCommitRequest(args, cfg, idempotencyKey, target, commitBody, requestTimeoutMs) {
   try {
     const commitRes = await executeRequest({
       ...args,
@@ -1089,7 +1177,7 @@ async function executeCommitRequest(args, cfg, idempotencyKey, target, commitBod
       },
       body: JSON.stringify(commitBody),
       autoLogin: !args.noLogin,
-      signal: resolveRequestSignal(args),
+      requestTimeoutMs,
     })
     await removePendingCommit(cfg.projectDir, idempotencyKey).catch(() => {})
     const commitData = commitRes.data || {}
@@ -1103,7 +1191,13 @@ async function executeCommitRequest(args, cfg, idempotencyKey, target, commitBod
   }
   catch (error) {
     if (error && typeof error === 'object') {
-      error.idempotencyKey = idempotencyKey
+      error.committed = false
+      if (isRetryableCommitError(error)) {
+        error.idempotencyKey = idempotencyKey
+      }
+      else {
+        await removePendingCommit(cfg.projectDir, idempotencyKey).catch(() => {})
+      }
     }
     throw error
   }
