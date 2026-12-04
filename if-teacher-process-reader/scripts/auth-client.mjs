@@ -48,20 +48,28 @@ export const DEFAULTS = Object.freeze({
 const VALID_PROJECT_KEY = /^[a-zA-Z0-9_-]+$/
 const LOOPBACK_CALLBACK_RE = /^http:\/\/127\.0\.0\.1:(\d+)\/callback$/
 const SECRET_KEYS = new Set([
-  'accessToken',
+  'accesstoken',
   'access_token',
-  'refreshToken',
+  'refreshtoken',
   'refresh_token',
-  'idToken',
+  'idtoken',
   'id_token',
-  'codeVerifier',
+  'codeverifier',
   'code_verifier',
   'token',
   'cookie',
+  'set-cookie',
   'secret',
-  'clientSecret',
+  'clientsecret',
   'client_secret',
   'authorization',
+])
+const FORBIDDEN_DOWNSTREAM_HEADERS = new Set([
+  'cookie',
+  'authorization',
+  'x-client-principal',
+  'x-user-id',
+  'x-user-role',
 ])
 
 export class CliError extends Error {
@@ -105,7 +113,7 @@ export function redact(value) {
   if (!value || typeof value !== 'object') return value
   const out = {}
   for (const [key, item] of Object.entries(value)) {
-    if (SECRET_KEYS.has(key)) continue
+    if (SECRET_KEYS.has(key.toLowerCase())) continue
     out[key] = redact(item)
   }
   return out
@@ -535,18 +543,18 @@ export function listenForCallback(options = {}) {
     try {
       const hostHeader = String(req.headers.host || '')
       const hostName = hostHeader.split(':')[0]
-      if (hostName && hostName !== DEFAULTS.listenHost) {
-        res.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8', Connection: 'close' })
+      if (!hostName || hostName !== DEFAULTS.listenHost) {
+        res.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store', Connection: 'close' })
         res.end('Invalid Host')
         return
       }
 
       let parsedUrl
       try {
-        parsedUrl = new URL(req.url || '/', `http://${hostHeader || DEFAULTS.listenHost}`)
+        parsedUrl = new URL(req.url || '/', `http://${hostHeader}`)
       }
       catch {
-        res.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8', Connection: 'close' })
+        res.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store', Connection: 'close' })
         res.end('Bad Request')
         return
       }
@@ -558,13 +566,13 @@ export function listenForCallback(options = {}) {
       }
 
       if (parsedUrl.pathname !== DEFAULTS.callbackPath) {
-        res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8', Connection: 'close' })
+        res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store', Connection: 'close' })
         res.end('Not Found')
         return
       }
 
       if (req.method !== 'GET') {
-        res.writeHead(405, { 'Content-Type': 'text/plain; charset=utf-8', Connection: 'close' })
+        res.writeHead(405, { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store', Connection: 'close' })
         res.end('Method Not Allowed')
         return
       }
@@ -575,28 +583,34 @@ export function listenForCallback(options = {}) {
       const errorDescription = parsedUrl.searchParams.get('error_description') || ''
 
       if (!safeStateEqual(state, expectedState)) {
-        res.writeHead(400, { 'Content-Type': 'text/html; charset=utf-8', Connection: 'close' })
+        res.writeHead(400, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store', Connection: 'close' })
         res.end(renderHtml('State 验证失败', '授权请求状态校验未通过，已拒绝伪造回调。', true))
         return
       }
 
       if (error) {
-        res.writeHead(400, { 'Content-Type': 'text/html; charset=utf-8', Connection: 'close' })
-        res.end(renderHtml('授权失败', errorDescription || error, true))
-        settleError(fail(`登录授权被拒绝: ${error}`, 'unauthenticated', { oauthError: error }))
+        res.writeHead(400, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store', Connection: 'close' })
+        res.end(
+          renderHtml('授权失败', errorDescription || error, true),
+          () => settleError(fail(`登录授权被拒绝: ${error}`, 'unauthenticated', { oauthError: error })),
+        )
         return
       }
 
       if (!code) {
-        res.writeHead(400, { 'Content-Type': 'text/html; charset=utf-8', Connection: 'close' })
-        res.end(renderHtml('授权失败', '回调缺少授权码，请在终端重新发起登录。', true))
-        settleError(fail('回调缺少授权码 code', 'unauthenticated'))
+        res.writeHead(400, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store', Connection: 'close' })
+        res.end(
+          renderHtml('授权失败', '回调缺少授权码，请在终端重新发起登录。', true),
+          () => settleError(fail('回调缺少授权码 code', 'unauthenticated')),
+        )
         return
       }
 
-      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', Connection: 'close' })
-      res.end(renderHtml('授权成功', '已完成教师过程记录读取身份验证，可关闭此窗口返回终端。', false))
-      settleSuccess({ code, state })
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store', Connection: 'close' })
+      res.end(
+        renderHtml('授权成功', '已完成教师过程记录读取身份验证，可关闭此窗口返回终端。', false),
+        () => settleSuccess({ code, state }),
+      )
     }
     catch {
       res.writeHead(500, { 'Content-Type': 'text/plain; charset=utf-8', Connection: 'close' })
@@ -643,12 +657,34 @@ export function listenForCallback(options = {}) {
   }
 }
 
-export async function openBrowser(url) {
-  const command = process.platform === 'darwin' ? 'open' : process.platform === 'win32' ? 'cmd.exe' : 'xdg-open'
-  const args = process.platform === 'win32' ? ['/c', 'start', '""', url] : [url]
+export function resolveBrowserLaunch(url, platform = process.platform) {
+  let parsed
   try {
-    const cp = spawn(command, args, { stdio: 'ignore', detached: true })
-    cp.unref()
+    parsed = new URL(String(url ?? ''))
+  }
+  catch {
+    throw fail('浏览器授权地址无效', 'config')
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw fail('浏览器授权地址仅允许 http 或 https 协议', 'config')
+  }
+  const safeUrl = parsed.toString()
+  if (platform === 'darwin') {
+    return { command: 'open', args: [safeUrl], windowsHide: false }
+  }
+  if (platform === 'win32') {
+    // Avoid cmd.exe so OAuth query `&` parameters cannot be truncated or interpreted as shell commands.
+    return { command: 'rundll32.exe', args: ['url.dll,FileProtocolHandler', safeUrl], windowsHide: true }
+  }
+  return { command: 'xdg-open', args: [safeUrl], windowsHide: false }
+}
+
+export async function openBrowser(url, spawnFn = spawn) {
+  const { command, args, windowsHide } = resolveBrowserLaunch(url)
+  try {
+    const cp = spawnFn(command, args, { stdio: 'ignore', detached: true, windowsHide })
+    cp?.on?.('error', () => {})
+    cp?.unref?.()
   }
   catch {
     // URL is already printed to stderr for manual opening
@@ -792,11 +828,13 @@ export function classifyApiError(status, body) {
   return 'api'
 }
 
-function buildBearerHeaders(accessToken, customHeaders = {}, body = undefined) {
+export function buildBearerHeaders(accessToken, customHeaders = {}, body = undefined) {
   const headers = {}
-  for (const [key, value] of Object.entries(customHeaders)) {
-    const lower = key.toLowerCase()
-    if (lower === 'cookie' || lower === 'authorization') continue
+  const entries = customHeaders instanceof Headers
+    ? customHeaders.entries()
+    : Object.entries(customHeaders || {})
+  for (const [key, value] of entries) {
+    if (FORBIDDEN_DOWNSTREAM_HEADERS.has(key.toLowerCase())) continue
     headers[key] = value
   }
   headers.Authorization = `Bearer ${accessToken}`
@@ -831,7 +869,9 @@ async function performFetch(url, { method, accessToken, customHeaders, body, fet
       json = JSON.parse(text)
     }
     catch {
-      throw fail('服务端响应无法解析为 JSON', 'protocol')
+      if (response.ok) {
+        throw fail('服务端响应无法解析为 JSON', 'protocol')
+      }
     }
   }
   return { response, json }
@@ -842,6 +882,17 @@ export async function executeRequest(options = {}) {
   if (!cfg.cmsUrl) {
     throw fail('缺少 CMS Origin，请先通过 config set 或 --url 配置。', 'config')
   }
+
+  const targetPath = String(options.path || '/')
+  if (targetPath.startsWith('//') || /^[a-zA-Z][a-zA-Z\d+\-.]*:/.test(targetPath)) {
+    throw fail('请求路径不允许包含协议或跨源主机', 'invalid_input')
+  }
+  const baseOrigin = new URL(cfg.cmsUrl).origin
+  const targetUrlObj = new URL(targetPath.startsWith('/') ? targetPath : `/${targetPath}`, `${cfg.cmsUrl}/`)
+  if (targetUrlObj.origin !== baseOrigin) {
+    throw fail('请求目标跨出已配置的 CMS Origin', 'invalid_input')
+  }
+  const targetUrl = targetUrlObj.toString()
 
   const fetchImpl = options.fetchFn || globalThis.fetch
   const autoLogin = options.autoLogin !== false
@@ -855,8 +906,6 @@ export async function executeRequest(options = {}) {
     session = logged.session
   }
 
-  const targetPath = String(options.path || '/')
-  const targetUrl = new URL(targetPath.startsWith('/') ? targetPath : `/${targetPath}`, `${cfg.cmsUrl}/`).toString()
   const method = String(options.method || 'GET').toUpperCase()
 
   let attempt = await performFetch(targetUrl, {

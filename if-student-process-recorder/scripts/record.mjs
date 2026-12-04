@@ -3,6 +3,7 @@
  * Student process-record CLI (`if-student-process-recorder`).
  * Zero external runtime dependencies (Node.js >= 20).
  */
+import { realpathSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import {
@@ -205,5 +206,15 @@ async function main() {
   }
 }
 
-const isMain = process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.meta.url
-if (isMain) await main()
+function isMainEntry() {
+  if (!process.argv[1]) return false
+  const resolved = resolve(process.argv[1])
+  try {
+    return pathToFileURL(realpathSync(resolved)).href === import.meta.url
+  }
+  catch {
+    return pathToFileURL(resolved).href === import.meta.url
+  }
+}
+
+if (isMainEntry()) await main()
