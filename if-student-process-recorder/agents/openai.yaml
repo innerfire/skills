@@ -1,0 +1,4 @@
+interface:
+  display_name: 学生过程记录上传
+  short_description: 学生按 innerfire-auth-cli 规范独立鉴权，准备基于里程碑的过程记录同步
+  default_prompt: 使用 $if-student-process-recorder 以学生身份完成过程记录独立鉴权与环境配置。所有操作通过 scripts/record.mjs 执行，禁止手写 curl，禁止读取或打印 session.json 与裸 token，禁止复用管理员或成果提交凭据。

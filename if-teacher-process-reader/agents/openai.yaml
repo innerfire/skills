@@ -1,0 +1,4 @@
+interface:
+  display_name: 教师过程记录读取
+  short_description: 教师按 innerfire-auth-cli 规范独立鉴权，准备只读审计学生过程记录
+  default_prompt: 使用 $if-teacher-process-reader 以教师身份完成过程记录独立鉴权与环境配置。所有操作通过 scripts/read.mjs 执行，禁止手写 curl，禁止读取或打印 session.json 与裸 token，禁止复用管理员或学生端凭据。
