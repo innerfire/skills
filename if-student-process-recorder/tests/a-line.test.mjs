@@ -1,12 +1,13 @@
 import assert from 'node:assert/strict'
-import { execFileSync, spawn } from 'node:child_process'
-import { createHash } from 'node:crypto'
+import { execFile, execFileSync, spawn } from 'node:child_process'
+import { createHash, randomUUID } from 'node:crypto'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { createServer, request as httpRequest } from 'node:http'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { describe, test } from 'node:test'
 import { fileURLToPath } from 'node:url'
+import { promisify } from 'node:util'
 import {
   DEFAULTS,
   ROLE_PROFILE,
@@ -28,7 +29,14 @@ import {
   saveSession,
   validateLoopbackCallbackUrl,
 } from '../scripts/auth-client.mjs'
+import {
+  deduplicateProcessRecordAttachments,
+  extractProcessRecordFileName,
+  normalizeProcessRecordPath,
+} from '../scripts/path-normalizer.mjs'
 import { dispatch, parseArgs } from '../scripts/record.mjs'
+
+const execFileAsync = promisify(execFile)
 
 const ADMIN_CLIENT = 'f9000a01deab6f84d57c'
 const TEACHER_CLIENT = '2a06575699b7fff7736f'
@@ -692,5 +700,1170 @@ describe('if-student-process-recorder JSO-406 auth', { concurrency: false }, () 
         net.restore()
       }
     })
+  })
+})
+
+function sha256Hex(buf) {
+  return createHash('sha256').update(buf).digest('hex')
+}
+
+async function readRawRequestBody(req) {
+  const chunks = []
+  for await (const chunk of req) {
+    chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk))
+  }
+  return Buffer.concat(chunks)
+}
+
+function findForbiddenKeys(value, seen = new Set()) {
+  if (!value || typeof value !== 'object') return null
+  if (seen.has(value)) return null
+  seen.add(value)
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      const hit = findForbiddenKeys(item, seen)
+      if (hit) return hit
+    }
+    return null
+  }
+  for (const [key, nested] of Object.entries(value)) {
+    if (key.toLowerCase().includes('submission')) return key
+    const hit = findForbiddenKeys(nested, seen)
+    if (hit) return hit
+  }
+  return null
+}
+
+function createMockProcessRecordServer(options = {}) {
+  const requests = []
+  const filesBySha = new Map()
+  const filesById = new Map()
+  const draftsByKey = new Map()
+  const commitsByIdempotencyKey = new Map()
+  let nextDraftRevision = 0
+  let commitCallCount = 0
+  let fileUploadCount = 0
+  let draftUpsertCount = 0
+
+  const defaultCatalog = options.catalog || {
+    schemaVersion: 1,
+    role: 'student',
+    courseSchedules: [
+      {
+        scheduleId: '01930000-0000-7000-8000-000000000101',
+        snapshotId: '01930000-0000-7000-8000-000000000102',
+        scheduleName: 'AI 工程实践（秋）',
+        derivedStatus: 'learning',
+        startsAt: '2026-09-01T00:00:00.000Z',
+        endsAt: null,
+        milestones: [
+          {
+            target: {
+              targetType: 'schedule_milestone',
+              parentScheduleId: '01930000-0000-7000-8000-000000000101',
+              scheduleSnapshotId: '01930000-0000-7000-8000-000000000102',
+              milestoneId: '01930000-0000-7000-8000-000000000103',
+            },
+            milestoneId: '01930000-0000-7000-8000-000000000103',
+            milestoneName: '里程碑 1：需求梳理',
+            milestonePosition: 1,
+            chapterId: '01930000-0000-7000-8000-000000000104',
+            chapterName: '第一章',
+            chapterPosition: 1,
+            chapterOpen: true,
+            milestoneOpen: true,
+            isOpen: true,
+            allowedActions: ['write', 'read'],
+          },
+          {
+            target: {
+              targetType: 'schedule_milestone',
+              parentScheduleId: '01930000-0000-7000-8000-000000000101',
+              scheduleSnapshotId: '01930000-0000-7000-8000-000000000102',
+              milestoneId: '01930000-0000-7000-8000-000000000105',
+            },
+            milestoneId: '01930000-0000-7000-8000-000000000105',
+            milestoneName: '里程碑 2：未开放阶段',
+            milestonePosition: 2,
+            chapterId: '01930000-0000-7000-8000-000000000104',
+            chapterName: '第一章',
+            chapterPosition: 1,
+            chapterOpen: true,
+            milestoneOpen: false,
+            isOpen: false,
+            allowedActions: ['read'],
+          },
+        ],
+      },
+      {
+        scheduleId: '01930000-0000-7000-8000-000000000111',
+        snapshotId: '01930000-0000-7000-8000-000000000112',
+        scheduleName: '未开课日程',
+        derivedStatus: 'pending',
+        startsAt: '2026-11-01T00:00:00.000Z',
+        endsAt: null,
+        milestones: [
+          {
+            target: {
+              targetType: 'schedule_milestone',
+              parentScheduleId: '01930000-0000-7000-8000-000000000111',
+              scheduleSnapshotId: '01930000-0000-7000-8000-000000000112',
+              milestoneId: '01930000-0000-7000-8000-000000000113',
+            },
+            milestoneId: '01930000-0000-7000-8000-000000000113',
+            milestoneName: '待开课里程碑',
+            milestonePosition: 1,
+            chapterId: null,
+            chapterName: null,
+            chapterPosition: null,
+            chapterOpen: true,
+            milestoneOpen: true,
+            isOpen: true,
+            allowedActions: ['read'],
+          },
+        ],
+      },
+    ],
+    practiceChecklists: [
+      {
+        practiceChecklistId: '01930000-0000-7000-8000-000000000201',
+        title: 'V1.3 实践任务清单',
+        derivedStatus: 'learning',
+        startsAt: '2026-09-01T00:00:00.000Z',
+        endsAt: null,
+        tasks: [
+          {
+            practiceTaskId: '01930000-0000-7000-8000-000000000202',
+            subScheduleId: '01930000-0000-7000-8000-000000000203',
+            snapshotId: '01930000-0000-7000-8000-000000000204',
+            taskTitle: '实验任务 A',
+            position: 1,
+            taskOpen: true,
+            subScheduleDerivedStatus: 'learning',
+            milestones: [
+              {
+                target: {
+                  targetType: 'practice_milestone',
+                  parentPracticeChecklistId: '01930000-0000-7000-8000-000000000201',
+                  practiceTaskId: '01930000-0000-7000-8000-000000000202',
+                  scheduleSnapshotId: '01930000-0000-7000-8000-000000000204',
+                  milestoneId: '01930000-0000-7000-8000-000000000205',
+                },
+                milestoneId: '01930000-0000-7000-8000-000000000205',
+                milestoneName: '实践里程碑 P1',
+                milestonePosition: 1,
+                chapterId: '01930000-0000-7000-8000-000000000206',
+                chapterName: '实践章节',
+                chapterPosition: 1,
+                chapterOpen: true,
+                milestoneOpen: true,
+                isOpen: true,
+                allowedActions: ['write', 'read'],
+              },
+            ],
+          },
+        ],
+      },
+    ],
+  }
+
+  const sendJson = (res, status, body) => {
+    res.writeHead(status, {
+      'content-type': 'application/json',
+      'cache-control': 'private, no-store',
+    })
+    res.end(JSON.stringify(body))
+  }
+
+  const sendOk = (res, status, data) => {
+    sendJson(res, status, {
+      code: 'OK',
+      message: 'success',
+      data,
+      traceId: '01930000-0000-7000-8000-000000009999',
+    })
+  }
+
+  const sendErr = (res, status, code, message) => {
+    sendJson(res, status, {
+      code,
+      message,
+      traceId: '01930000-0000-7000-8000-000000009999',
+    })
+  }
+
+  const server = createServer(async (req, res) => {
+    try {
+      const reqUrl = new URL(req.url || '/', 'http://127.0.0.1')
+      const rawBody = await readRawRequestBody(req)
+      const cookieHeader = req.headers.cookie ?? null
+      const authHeader = req.headers.authorization ?? null
+
+      requests.push({
+        method: req.method,
+        pathname: reqUrl.pathname,
+        search: reqUrl.search,
+        headers: { ...req.headers },
+        cookieHeader,
+        authHeader,
+        rawBody,
+      })
+
+      if (cookieHeader !== null) {
+        return sendErr(res, 403, 'CLIENT_COOKIE_PRESENT', '禁止携带 Cookie')
+      }
+      if (!authHeader || !authHeader.startsWith('Bearer ')) {
+        return sendErr(res, 401, 'AUTH_UNAUTHENTICATED', '缺少 Bearer Token')
+      }
+      if (options.validToken && authHeader !== `Bearer ${options.validToken}`) {
+        return sendErr(res, 401, 'AUTH_UNAUTHENTICATED', 'Token 无效')
+      }
+
+      if (req.method === 'GET' && reqUrl.pathname === '/v1/student/process-records/targets') {
+        const onlyOpen = reqUrl.searchParams.get('onlyOpen') === 'true'
+        const targetType = reqUrl.searchParams.get('targetType') || 'all'
+        const courseSchedules = targetType === 'practice_milestone'
+          ? []
+          : defaultCatalog.courseSchedules
+              .map(schedule => ({
+                ...schedule,
+                milestones: onlyOpen ? schedule.milestones.filter(m => m.isOpen && schedule.derivedStatus === 'learning') : schedule.milestones,
+              }))
+              .filter(schedule => schedule.milestones.length > 0)
+        const practiceChecklists = targetType === 'schedule_milestone'
+          ? []
+          : defaultCatalog.practiceChecklists
+              .map(checklist => ({
+                ...checklist,
+                tasks: checklist.tasks
+                  .map(task => ({
+                    ...task,
+                    milestones: onlyOpen
+                      ? task.milestones.filter(m => m.isOpen && task.taskOpen && checklist.derivedStatus === 'learning' && task.subScheduleDerivedStatus === 'learning')
+                      : task.milestones,
+                  }))
+                  .filter(task => task.milestones.length > 0),
+              }))
+              .filter(checklist => checklist.tasks.length > 0)
+
+        return sendOk(res, 200, {
+          schemaVersion: 1,
+          role: 'student',
+          courseSchedules,
+          practiceChecklists,
+        })
+      }
+
+      if (req.method === 'POST' && reqUrl.pathname === '/v1/student/process-records/precheck') {
+        const json = JSON.parse(rawBody.toString('utf8'))
+        const forbidden = findForbiddenKeys(json)
+        if (forbidden) return sendErr(res, 400, 'PROCESS_RECORD_SUBMISSION_BINDING_FORBIDDEN', `forbidden ${forbidden}`)
+        const attachmentSha256s = Array.isArray(json.attachmentSha256s) ? json.attachmentSha256s : []
+        const matchedFiles = []
+        const missingSha256s = []
+        for (const sha of attachmentSha256s) {
+          const existing = filesBySha.get(sha)
+          if (existing) {
+            matchedFiles.push({
+              contentSha256: sha,
+              fileObjectId: existing.fileObjectId,
+              byteLength: existing.byteLength,
+              mimeType: existing.mimeType,
+            })
+          }
+          else {
+            missingSha256s.push(sha)
+          }
+        }
+        return sendOk(res, 200, {
+          schemaVersion: 1,
+          sessionExists: draftsByKey.size > 0,
+          transcriptMatched: false,
+          matchedFiles,
+          missingSha256s,
+        })
+      }
+
+      if (req.method === 'POST' && reqUrl.pathname === '/v1/student/process-records/files') {
+        const form = await new Response(rawBody, {
+          headers: { 'content-type': req.headers['content-type'] || '' },
+        }).formData()
+        const target = JSON.parse(String(form.get('target') || '{}'))
+        const sessionId = String(form.get('sessionId') || '')
+        const forbidden = findForbiddenKeys(target)
+        if (forbidden || !sessionId) return sendErr(res, 400, 'COMMON_INVALID_ARGUMENT', 'invalid upload metadata')
+        const file = form.get('file')
+        if (!file || typeof file === 'string') return sendErr(res, 400, 'COMMON_INVALID_ARGUMENT', 'missing file')
+        const bytes = Buffer.from(await file.arrayBuffer())
+        const sha = sha256Hex(bytes)
+        fileUploadCount += 1
+        let record = filesBySha.get(sha)
+        let deduplicated = true
+        if (!record) {
+          deduplicated = false
+          record = {
+            fileObjectId: `01930000-0000-7000-8000-${String(filesById.size + 1).padStart(12, '0')}`,
+            contentSha256: sha,
+            byteLength: bytes.byteLength,
+            mimeType: file.type || 'application/octet-stream',
+            bytes,
+          }
+          filesBySha.set(sha, record)
+          filesById.set(record.fileObjectId, record)
+        }
+        return sendOk(res, deduplicated ? 200 : 201, {
+          schemaVersion: 1,
+          fileObjectId: record.fileObjectId,
+          contentSha256: record.contentSha256,
+          byteLength: record.byteLength,
+          mimeType: record.mimeType,
+          deduplicated,
+        })
+      }
+
+      if (req.method === 'PUT' && reqUrl.pathname === '/v1/student/process-records/drafts') {
+        const form = await new Response(rawBody, {
+          headers: { 'content-type': req.headers['content-type'] || '' },
+        }).formData()
+        const metadata = JSON.parse(String(form.get('metadata') || '{}'))
+        const forbidden = findForbiddenKeys(metadata)
+        if (forbidden) return sendErr(res, 400, 'PROCESS_RECORD_SUBMISSION_BINDING_FORBIDDEN', `forbidden ${forbidden}`)
+        const file = form.get('file')
+        if (!file || typeof file === 'string') return sendErr(res, 400, 'COMMON_INVALID_ARGUMENT', 'missing transcript file')
+        const transcriptBytes = Buffer.from(await file.arrayBuffer())
+        const transcriptSha256 = sha256Hex(transcriptBytes)
+        draftUpsertCount += 1
+        nextDraftRevision += 1
+        const draftId = `01930000-1111-7000-8000-${String(nextDraftRevision).padStart(12, '0')}`
+
+        const previewResources = (metadata.resources || []).map((item) => {
+          const normalizedPath = normalizeProcessRecordPath(item.sourcePath)
+          const fileName = extractProcessRecordFileName(normalizedPath)
+          const uploaded = filesById.get(item.fileObjectId)
+          if (!uploaded) throw new Error(`Missing uploaded fileObjectId ${item.fileObjectId}`)
+          return {
+            sourcePath: item.sourcePath,
+            normalizedPath,
+            fileName,
+            fileObjectId: item.fileObjectId,
+            contentSha256: uploaded.contentSha256,
+            mimeType: uploaded.mimeType,
+            fileSize: uploaded.byteLength,
+          }
+        })
+
+        const totalResourceBytes = previewResources.reduce((acc, r) => acc + r.fileSize, 0)
+        const draftState = {
+          draftId,
+          sessionId: metadata.sessionId,
+          target: metadata.target,
+          draftRevision: nextDraftRevision,
+          transcriptBytes,
+          transcriptSha256,
+          transcriptByteLength: transcriptBytes.byteLength,
+          resources: previewResources,
+        }
+        draftsByKey.set(`${metadata.target.milestoneId}:${metadata.sessionId}`, draftState)
+
+        return sendOk(res, 200, {
+          schemaVersion: 1,
+          draftId,
+          sessionIdRef: '01930000-2222-7000-8000-000000000001',
+          draftRevision: nextDraftRevision,
+          draftTranscriptMode: 'uploaded',
+          draftTranscriptSha256: transcriptSha256,
+          draftTranscriptByteLength: transcriptBytes.byteLength,
+          expiresAt: '2027-01-01T00:00:00.000Z',
+          preview: {
+            transcriptByteLength: transcriptBytes.byteLength,
+            transcriptSha256,
+            resourceCount: previewResources.length,
+            totalResourceBytes,
+            resources: previewResources,
+          },
+        })
+      }
+
+      if (req.method === 'POST' && reqUrl.pathname === '/v1/student/process-records/commits') {
+        const idempotencyKey = req.headers['idempotency-key']
+        if (!idempotencyKey || typeof idempotencyKey !== 'string') {
+          return sendErr(res, 400, 'COMMON_INVALID_ARGUMENT', '缺少 Idempotency-Key')
+        }
+        const body = JSON.parse(rawBody.toString('utf8'))
+        const forbidden = findForbiddenKeys(body)
+        if (forbidden) return sendErr(res, 400, 'PROCESS_RECORD_SUBMISSION_BINDING_FORBIDDEN', `forbidden ${forbidden}`)
+        commitCallCount += 1
+
+        const requestFingerprint = JSON.stringify({
+          target: body.target,
+          sessionId: body.sessionId,
+          draftId: body.draftId,
+          expectedDraftRevision: body.expectedDraftRevision,
+          expectedTranscriptSha256: body.expectedTranscriptSha256,
+        })
+
+        const existingCommit = commitsByIdempotencyKey.get(idempotencyKey)
+        if (existingCommit) {
+          if (existingCommit.requestFingerprint !== requestFingerprint) {
+            return sendErr(res, 409, 'COMMON_IDEMPOTENCY_CONFLICT', '幂等键已用于其他提交参数')
+          }
+          return sendOk(res, 201, existingCommit.data)
+        }
+
+        const draftState = draftsByKey.get(`${body.target.milestoneId}:${body.sessionId}`)
+        if (!draftState) {
+          return sendErr(res, 404, 'PROCESS_RECORD_DRAFT_NOT_FOUND', '草稿不存在')
+        }
+        if (
+          draftState.draftId !== body.draftId
+          || draftState.draftRevision !== body.expectedDraftRevision
+          || draftState.transcriptSha256 !== body.expectedTranscriptSha256
+        ) {
+          return sendErr(res, 412, 'COMMON_VERSION_MISMATCH', '草稿版本不匹配')
+        }
+
+        const commitData = {
+          schemaVersion: 1,
+          sessionIdRef: '01930000-2222-7000-8000-000000000001',
+          sessionId: body.sessionId,
+          unchanged: false,
+          commitRevision: 1,
+          latestTranscriptVersionNo: 1,
+          transcriptVersionId: '01930000-3333-7000-8000-000000000001',
+          transcriptFileObjectId: '01930000-4444-7000-8000-000000000001',
+          transcriptSha256: draftState.transcriptSha256,
+          transcriptByteLength: draftState.transcriptByteLength,
+          activeResourceCount: draftState.resources.length,
+          activeResourceTotalBytes: draftState.resources.reduce((acc, r) => acc + r.fileSize, 0),
+          committedAt: '2026-12-04T10:00:00.000Z',
+          resources: draftState.resources.map((r, idx) => ({
+            id: `01930000-5555-7000-8000-${String(idx + 1).padStart(12, '0')}`,
+            sourcePath: r.sourcePath,
+            normalizedPath: r.normalizedPath,
+            fileName: r.fileName,
+            versionNo: 1,
+            isLatest: true,
+            isActive: true,
+            fileObjectId: r.fileObjectId,
+            contentSha256: r.contentSha256,
+            mimeType: r.mimeType,
+            fileSize: r.fileSize,
+          })),
+        }
+
+        commitsByIdempotencyKey.set(idempotencyKey, {
+          requestFingerprint,
+          rawBodyText: rawBody.toString('utf8'),
+          data: commitData,
+        })
+        draftsByKey.delete(`${body.target.milestoneId}:${body.sessionId}`)
+
+        if (options.delayFirstCommitMs && commitCallCount === 1) {
+          await new Promise(resolveDelay => setTimeout(resolveDelay, options.delayFirstCommitMs))
+          if (res.writableEnded || res.destroyed) return
+        }
+
+        return sendOk(res, 201, commitData)
+      }
+
+      return sendErr(res, 404, 'NOT_FOUND', `Unhandled ${req.method} ${reqUrl.pathname}`)
+    }
+    catch (err) {
+      return sendErr(res, 500, 'COMMON_INTERNAL_ERROR', err?.message || 'mock server error')
+    }
+  })
+
+  return {
+    async start() {
+      await new Promise(resolveListen => server.listen(0, '127.0.0.1', resolveListen))
+      const port = server.address().port
+      return `http://127.0.0.1:${port}`
+    },
+    stop() {
+      server.closeAllConnections?.()
+      server.close()
+    },
+    getStats() {
+      return {
+        requests,
+        commitCallCount,
+        fileUploadCount,
+        draftUpsertCount,
+        uploadedTranscripts: [...requests]
+          .filter(r => r.method === 'PUT' && r.pathname === '/v1/student/process-records/drafts')
+          .map(r => r.rawBody),
+        commitRequests: requests.filter(r => r.method === 'POST' && r.pathname === '/v1/student/process-records/commits'),
+      }
+    },
+    getCommitsMap() {
+      return commitsByIdempotencyKey
+    },
+    getDraftsMap() {
+      return draftsByKey
+    },
+  }
+}
+
+describe('if-student-process-recorder JSO-407 V5 first upload & commit', { concurrency: false }, () => {
+  test('Scenario 1: targets list, preview without --yes, and --yes commit with raw .md & 3-path/2-sha dedup', async () => {
+    await withEnv(async (dir) => {
+      const mockServer = createMockProcessRecordServer({ validToken: SECRET_TOKEN_1 })
+      const cmsUrl = await mockServer.start()
+      process.env.XAI_STUDENT_PROCESS_CMS_URL = cmsUrl
+
+      await saveSession('xai-student-process', {
+        accessToken: SECRET_TOKEN_1,
+        expiresAt: Math.floor(Date.now() / 1000) + 3600,
+      })
+
+      const workDir = join(dir, 'workspace')
+      mkdirSync(join(workDir, 'dir-a'), { recursive: true })
+      mkdirSync(join(workDir, 'dir-b'), { recursive: true })
+
+      const mdPath = join(workDir, 'session-log.md')
+      const originalMdContent = '# 实验过程记录\n\n本地原始 Markdown 正文，包含图片引用 ![图1](./dir-a/arch.png) 与绝对不可被改写的文本。\n'
+      writeFileSync(mdPath, originalMdContent, 'utf8')
+      const originalMdBytes = readFileSync(mdPath)
+
+      // 3 distinct normalized paths, where 2 share the exact same SHA-256 bytes!
+      const sharedPngBytes = Buffer.from([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x01, 0x02, 0x03, 0x04])
+      const uniqueTxtBytes = Buffer.from('trace-output-log\n', 'utf8')
+      const file1 = join(workDir, 'dir-a', 'arch.png')
+      const file2 = join(workDir, 'dir-b', 'arch-copy.png')
+      const file3 = join(workDir, 'notes.txt')
+      writeFileSync(file1, sharedPngBytes)
+      writeFileSync(file2, sharedPngBytes)
+      writeFileSync(file3, uniqueTxtBytes)
+
+      const recordScript = join(dirname(dirname(fileURLToPath(import.meta.url))), 'scripts', 'record.mjs')
+
+      try {
+        // 1. targets list
+        const { stdout: targetsStdout } = await execFileAsync(
+          process.execPath,
+          [recordScript, 'targets', 'list', '--only-open', '--json'],
+          { encoding: 'utf8', env: process.env },
+        )
+        const targetsResult = JSON.parse(targetsStdout)
+        assert.equal(targetsResult.ok, true)
+        assert.equal(targetsResult.courseSchedules.length, 1)
+        assert.equal(targetsResult.practiceChecklists.length, 1)
+        const practiceTarget = targetsResult.practiceChecklists[0].tasks[0].milestones[0].target
+        assert.equal(practiceTarget.targetType, 'practice_milestone')
+
+        // 2. upload WITHOUT --yes -> preview only, NEVER calls /commits
+        const { stdout: previewStdout } = await execFileAsync(
+          process.execPath,
+          [
+            recordScript,
+            'upload',
+            '--target',
+            JSON.stringify(practiceTarget),
+            '--session-id',
+            'agent/2026:abc',
+            '--transcript',
+            mdPath,
+            '--attachment',
+            file1,
+            '--attachment',
+            file2,
+            '--attachment',
+            file3,
+            '--json',
+          ],
+          { encoding: 'utf8', env: process.env },
+        )
+        const previewResult = JSON.parse(previewStdout)
+        assert.equal(previewResult.ok, true)
+        assert.equal(previewResult.mode, 'preview')
+        assert.equal(previewResult.committed, false)
+        assert.equal(previewResult.sessionId, 'agent/2026:abc')
+        assert.equal(previewResult.draftRevision, 1)
+        assert.equal(previewResult.preview.resourceCount, 3)
+        assert.equal(previewResult.deduplication.uniquePhysicalUploads, 2)
+        assert.equal(mockServer.getStats().commitCallCount, 0)
+        assert.equal(mockServer.getStats().fileUploadCount, 2)
+
+        const previewIdsByPath = new Map(previewResult.preview.resources.map(r => [r.normalizedPath, r.fileObjectId]))
+        assert.equal(previewIdsByPath.get(normalizeProcessRecordPath(file1)), previewIdsByPath.get(normalizeProcessRecordPath(file2)))
+        assert.notEqual(previewIdsByPath.get(normalizeProcessRecordPath(file1)), previewIdsByPath.get(normalizeProcessRecordPath(file3)))
+
+        // 3. upload WITH --yes -> precheck skips already uploaded files (0 new uploads), commits .md v1 + 3 mappings v1
+        const { stdout: commitStdout } = await execFileAsync(
+          process.execPath,
+          [
+            recordScript,
+            'upload',
+            '--target-type',
+            'practice_milestone',
+            '--practice-checklist-id',
+            practiceTarget.parentPracticeChecklistId,
+            '--practice-task-id',
+            practiceTarget.practiceTaskId,
+            '--milestone-id',
+            practiceTarget.milestoneId,
+            '--session-id',
+            'agent/2026:abc',
+            '--transcript',
+            mdPath,
+            '--attachment',
+            file1,
+            '--attachment',
+            file2,
+            '--attachment',
+            file3,
+            '--yes',
+            '--json',
+          ],
+          { encoding: 'utf8', env: process.env },
+        )
+        const commitResult = JSON.parse(commitStdout)
+        assert.equal(commitResult.ok, true)
+        assert.equal(commitResult.mode, 'commit')
+        assert.equal(commitResult.committed, true)
+        assert.equal(commitResult.latestTranscriptVersionNo, 1)
+        assert.equal(commitResult.commitRevision, 1)
+        assert.equal(commitResult.activeResourceCount, 3)
+        assert.equal(commitResult.resources.length, 3)
+        assert.ok(commitResult.idempotencyKey)
+
+        // Mock server stats assertions
+        const stats = mockServer.getStats()
+        assert.equal(stats.fileUploadCount, 2)
+        assert.equal(stats.commitCallCount, 1)
+        assert.ok(stats.commitRequests[0].headers['idempotency-key'])
+
+        // Zero Cookie, zero submissionId, sessionId never in URL path
+        for (const reqInfo of stats.requests) {
+          assert.equal(reqInfo.cookieHeader, null)
+          assert.equal(reqInfo.authHeader, `Bearer ${SECRET_TOKEN_1}`)
+          assert.equal(reqInfo.pathname.includes('agent'), false)
+          assert.equal(reqInfo.pathname.includes('2026:abc'), false)
+          if (reqInfo.headers['content-type']?.includes('application/json')) {
+            const parsed = JSON.parse(reqInfo.rawBody.toString('utf8'))
+            assert.equal(findForbiddenKeys(parsed), null)
+          }
+        }
+
+        // Local .md unchanged byte-for-byte & uploaded .md matches local bytes 100%
+        assert.deepEqual(readFileSync(mdPath), originalMdBytes)
+        const lastDraft = mockServer.getStats().requests.filter(r => r.pathname === '/v1/student/process-records/drafts').pop()
+        const parsedForm = await new Response(lastDraft.rawBody, {
+          headers: { 'content-type': lastDraft.headers['content-type'] },
+        }).formData()
+        const uploadedMdBytes = Buffer.from(await parsedForm.get('file').arrayBuffer())
+        assert.deepEqual(uploadedMdBytes, originalMdBytes)
+        assert.equal(uploadedMdBytes.toString('utf8').includes('xai-process-file://'), false)
+      }
+      finally {
+        mockServer.stop()
+      }
+    })
+  })
+
+  test('Scenario 2: blocks course_report, parent targets, non-learning, closed, ambiguous, bad md, path conflict, submissionId', async () => {
+    await withEnv(async (dir) => {
+      const mockServer = createMockProcessRecordServer({ validToken: SECRET_TOKEN_1 })
+      const cmsUrl = await mockServer.start()
+      process.env.XAI_STUDENT_PROCESS_CMS_URL = cmsUrl
+
+      await saveSession('xai-student-process', {
+        accessToken: SECRET_TOKEN_1,
+        expiresAt: Math.floor(Date.now() / 1000) + 3600,
+      })
+
+      const workDir = join(dir, 's2')
+      mkdirSync(workDir, { recursive: true })
+      const validMd = join(workDir, 'valid.md')
+      const emptyMd = join(workDir, 'empty.md')
+      const badUtf8Md = join(workDir, 'bad-utf8.md')
+      const notMd = join(workDir, 'notes.txt')
+      const attA = join(workDir, 'att-a.txt')
+      const attB = join(workDir, 'att-b.txt')
+      writeFileSync(validMd, '# Valid\n', 'utf8')
+      writeFileSync(emptyMd, '')
+      writeFileSync(badUtf8Md, Buffer.from([0xFF, 0xFE, 0x80, 0x81]))
+      writeFileSync(notMd, 'plain text', 'utf8')
+      writeFileSync(attA, 'alpha', 'utf8')
+      writeFileSync(attB, 'beta', 'utf8')
+
+      try {
+        // 1. --submission-id / submissionId forbidden
+        assert.throws(() => parseArgs(['upload', '--submission-id', 'sub-1']), {
+          code: 'PROCESS_RECORD_SUBMISSION_BINDING_FORBIDDEN',
+        })
+        assert.throws(() => parseArgs(['upload', '--submissionId=sub-1']), {
+          code: 'PROCESS_RECORD_SUBMISSION_BINDING_FORBIDDEN',
+        })
+        await assert.rejects(
+          () => dispatch(parseArgs([
+            'upload',
+            '--target',
+            JSON.stringify({
+              targetType: 'schedule_milestone',
+              parentScheduleId: '01930000-0000-7000-8000-000000000101',
+              scheduleSnapshotId: '01930000-0000-7000-8000-000000000102',
+              milestoneId: '01930000-0000-7000-8000-000000000103',
+              submissionId: 'sub-999',
+            }),
+            '--session-id',
+            's-1',
+            '--transcript',
+            validMd,
+          ])),
+          { code: 'PROCESS_RECORD_SUBMISSION_BINDING_FORBIDDEN' },
+        )
+
+        // 2. course_report / parent-only targets blocked
+        await assert.rejects(
+          () => dispatch(parseArgs([
+            'upload',
+            '--target-type',
+            'course_report',
+            '--milestone-id',
+            '01930000-0000-7000-8000-000000000103',
+            '--session-id',
+            's-1',
+            '--transcript',
+            validMd,
+          ])),
+          { code: 'PROCESS_RECORD_TARGET_INVALID' },
+        )
+        await assert.rejects(
+          () => dispatch(parseArgs([
+            'upload',
+            '--schedule-id',
+            '01930000-0000-7000-8000-000000000101',
+            '--session-id',
+            's-1',
+            '--transcript',
+            validMd,
+          ])),
+          { code: 'PROCESS_RECORD_TARGET_INVALID' },
+        )
+        await assert.rejects(
+          () => dispatch(parseArgs([
+            'upload',
+            '--practice-checklist-id',
+            '01930000-0000-7000-8000-000000000201',
+            '--session-id',
+            's-1',
+            '--transcript',
+            validMd,
+          ])),
+          { code: 'PROCESS_RECORD_TARGET_INVALID' },
+        )
+
+        // 3. Multiple milestones without explicit unique target -> never picks first silently
+        await assert.rejects(
+          () => dispatch(parseArgs([
+            'upload',
+            '--session-id',
+            's-1',
+            '--transcript',
+            validMd,
+          ])),
+          { code: 'PROCESS_RECORD_TARGET_INVALID' },
+        )
+
+        // 4. Non-learning schedule & closed milestone blocked locally before precheck/files/drafts/commits
+        await assert.rejects(
+          () => dispatch(parseArgs([
+            'upload',
+            '--milestone-id',
+            '01930000-0000-7000-8000-000000000113',
+            '--session-id',
+            's-1',
+            '--transcript',
+            validMd,
+          ])),
+          { code: 'PROCESS_RECORD_TARGET_CLOSED' },
+        )
+        await assert.rejects(
+          () => dispatch(parseArgs([
+            'upload',
+            '--milestone-id',
+            '01930000-0000-7000-8000-000000000105',
+            '--session-id',
+            's-1',
+            '--transcript',
+            validMd,
+          ])),
+          { code: 'PROCESS_RECORD_TARGET_CLOSED' },
+        )
+
+        // 5. Empty .md, invalid UTF-8 .md, non-.md blocked
+        await assert.rejects(
+          () => dispatch(parseArgs([
+            'upload',
+            '--milestone-id',
+            '01930000-0000-7000-8000-000000000103',
+            '--session-id',
+            's-1',
+            '--transcript',
+            emptyMd,
+          ])),
+          { code: 'invalid_input' },
+        )
+        await assert.rejects(
+          () => dispatch(parseArgs([
+            'upload',
+            '--milestone-id',
+            '01930000-0000-7000-8000-000000000103',
+            '--session-id',
+            's-1',
+            '--transcript',
+            badUtf8Md,
+          ])),
+          { code: 'PROCESS_RECORD_FILE_TYPE_FORBIDDEN' },
+        )
+        await assert.rejects(
+          () => dispatch(parseArgs([
+            'upload',
+            '--milestone-id',
+            '01930000-0000-7000-8000-000000000103',
+            '--session-id',
+            's-1',
+            '--transcript',
+            notMd,
+          ])),
+          { code: 'PROCESS_RECORD_FILE_TYPE_FORBIDDEN' },
+        )
+
+        // 6. Conflicting normalizedPath with different SHA-256 content blocked locally
+        await assert.rejects(
+          () => dispatch(parseArgs([
+            'upload',
+            '--milestone-id',
+            '01930000-0000-7000-8000-000000000103',
+            '--session-id',
+            's-1',
+            '--transcript',
+            validMd,
+            '--resource',
+            JSON.stringify({ localPath: attA, sourcePath: './docs/note.txt' }),
+            '--resource',
+            JSON.stringify({ localPath: attB, sourcePath: 'docs/sub/../note.txt' }),
+          ])),
+          { code: 'PROCESS_RECORD_CONFLICTING_PATH_IN_REQUEST' },
+        )
+
+        // 7. Oversized > 10 MiB .md blocked locally
+        const oversizedMd = join(workDir, 'oversized.md')
+        writeFileSync(oversizedMd, Buffer.alloc(10 * 1024 * 1024 + 1, 0x61))
+        await assert.rejects(
+          () => dispatch(parseArgs([
+            'upload',
+            '--milestone-id',
+            '01930000-0000-7000-8000-000000000103',
+            '--session-id',
+            's-1',
+            '--transcript',
+            oversizedMd,
+          ])),
+          { code: 'PROCESS_RECORD_FILE_TOO_LARGE' },
+        )
+
+        // Verify none of the blocked calls touched /precheck, /files, /drafts, or /commits
+        const stats = mockServer.getStats()
+        assert.equal(stats.fileUploadCount, 0)
+        assert.equal(stats.draftUpsertCount, 0)
+        assert.equal(stats.commitCallCount, 0)
+      }
+      finally {
+        mockServer.stop()
+      }
+
+      // 7. Ambiguous milestoneId across two schedules/tasks -> PROCESS_RECORD_TARGET_AMBIGUOUS
+      const dupMilestoneId = '01930000-0000-7000-8000-000000000888'
+      const dupServer = createMockProcessRecordServer({
+        validToken: SECRET_TOKEN_1,
+        catalog: {
+          schemaVersion: 1,
+          role: 'student',
+          courseSchedules: [
+            {
+              scheduleId: '01930000-0000-7000-8000-000000000701',
+              snapshotId: '01930000-0000-7000-8000-000000000702',
+              scheduleName: '课程 A',
+              derivedStatus: 'learning',
+              startsAt: '2026-09-01T00:00:00.000Z',
+              endsAt: null,
+              milestones: [
+                {
+                  target: {
+                    targetType: 'schedule_milestone',
+                    parentScheduleId: '01930000-0000-7000-8000-000000000701',
+                    scheduleSnapshotId: '01930000-0000-7000-8000-000000000702',
+                    milestoneId: dupMilestoneId,
+                  },
+                  milestoneId: dupMilestoneId,
+                  milestoneName: '同名里程碑 A',
+                  milestonePosition: 1,
+                  chapterId: null,
+                  chapterName: null,
+                  chapterPosition: null,
+                  chapterOpen: true,
+                  milestoneOpen: true,
+                  isOpen: true,
+                  allowedActions: ['write', 'read'],
+                },
+              ],
+            },
+            {
+              scheduleId: '01930000-0000-7000-8000-000000000703',
+              snapshotId: '01930000-0000-7000-8000-000000000704',
+              scheduleName: '课程 B',
+              derivedStatus: 'learning',
+              startsAt: '2026-09-01T00:00:00.000Z',
+              endsAt: null,
+              milestones: [
+                {
+                  target: {
+                    targetType: 'schedule_milestone',
+                    parentScheduleId: '01930000-0000-7000-8000-000000000703',
+                    scheduleSnapshotId: '01930000-0000-7000-8000-000000000704',
+                    milestoneId: dupMilestoneId,
+                  },
+                  milestoneId: dupMilestoneId,
+                  milestoneName: '同名里程碑 B',
+                  milestonePosition: 1,
+                  chapterId: null,
+                  chapterName: null,
+                  chapterPosition: null,
+                  chapterOpen: true,
+                  milestoneOpen: true,
+                  isOpen: true,
+                  allowedActions: ['write', 'read'],
+                },
+              ],
+            },
+          ],
+          practiceChecklists: [],
+        },
+      })
+      const dupCmsUrl = await dupServer.start()
+      process.env.XAI_STUDENT_PROCESS_CMS_URL = dupCmsUrl
+      try {
+        await assert.rejects(
+          () => dispatch(parseArgs([
+            'upload',
+            '--milestone-id',
+            dupMilestoneId,
+            '--session-id',
+            's-1',
+            '--transcript',
+            validMd,
+          ])),
+          { code: 'PROCESS_RECORD_TARGET_AMBIGUOUS' },
+        )
+      }
+      finally {
+        dupServer.stop()
+      }
+    })
+  })
+
+  test('Scenario 3a: commit timeout preserves files, never claims success, prints Idempotency-Key, and retries idempotently', async () => {
+    await withEnv(async (dir) => {
+      const mockServer = createMockProcessRecordServer({
+        validToken: SECRET_TOKEN_1,
+        delayFirstCommitMs: 500,
+      })
+      const cmsUrl = await mockServer.start()
+      process.env.XAI_STUDENT_PROCESS_CMS_URL = cmsUrl
+
+      await saveSession('xai-student-process', {
+        accessToken: SECRET_TOKEN_1,
+        expiresAt: Math.floor(Date.now() / 1000) + 3600,
+      })
+
+      const workDir = join(dir, 's3')
+      mkdirSync(workDir, { recursive: true })
+      const mdPath = join(workDir, 'transcript.md')
+      const attPath = join(workDir, 'diagram.png')
+      const mdBytes = Buffer.from('# Timeout Retry Test\n\nContent stays untouched.\n', 'utf8')
+      const pngBytes = Buffer.from([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0xAA, 0xBB])
+      writeFileSync(mdPath, mdBytes)
+      writeFileSync(attPath, pngBytes)
+
+      const recordScript = join(dirname(dirname(fileURLToPath(import.meta.url))), 'scripts', 'record.mjs')
+      const milestoneId = '01930000-0000-7000-8000-000000000103'
+
+      try {
+        // Attempt 1: hits timeout while POST /commits is delayed (mock server finishes first commit in background)
+        let firstFailedPayload = null
+        try {
+          await execFileAsync(
+            process.execPath,
+            [
+              recordScript,
+              'upload',
+              '--target-type',
+              'schedule_milestone',
+              '--milestone-id',
+              milestoneId,
+              '--session-id',
+              'agent/2026:timeout-case',
+              '--transcript',
+              mdPath,
+              '--attachment',
+              attPath,
+              '--timeout-ms',
+              '120',
+              '--yes',
+              '--json',
+            ],
+            { env: process.env },
+          )
+          assert.fail('Expected first commit attempt to fail on timeout')
+        }
+        catch (err) {
+          assert.equal(err.code, 1)
+          firstFailedPayload = JSON.parse(err.stdout)
+        }
+
+        assert.equal(firstFailedPayload.ok, false)
+        assert.equal(firstFailedPayload.code, 'timeout')
+        assert.equal(firstFailedPayload.committed, false)
+        assert.ok(firstFailedPayload.idempotencyKey)
+        assert.match(firstFailedPayload.retryHint, new RegExp(firstFailedPayload.idempotencyKey))
+
+        // Local files remain completely intact
+        assert.deepEqual(readFileSync(mdPath), mdBytes)
+        assert.deepEqual(readFileSync(attPath), pngBytes)
+
+        // Wait for mock server background first commit handler to finish writing its idempotency record
+        await new Promise(resolveWait => setTimeout(resolveWait, 450))
+        assert.equal(mockServer.getDraftsMap().size, 0)
+
+        // Attempt 2: retry with --idempotency-key <key>, sends identical Idempotency-Key & exact commit body
+        const { stdout: retryStdout } = await execFileAsync(
+          process.execPath,
+          [
+            recordScript,
+            'upload',
+            '--target-type',
+            'schedule_milestone',
+            '--milestone-id',
+            milestoneId,
+            '--session-id',
+            'agent/2026:timeout-case',
+            '--transcript',
+            mdPath,
+            '--attachment',
+            attPath,
+            '--idempotency-key',
+            firstFailedPayload.idempotencyKey,
+            '--yes',
+            '--json',
+          ],
+          { encoding: 'utf8', env: process.env },
+        )
+        const retryResult = JSON.parse(retryStdout)
+        assert.equal(retryResult.ok, true)
+        assert.equal(retryResult.committed, true)
+        assert.equal(retryResult.idempotencyKey, firstFailedPayload.idempotencyKey)
+        assert.equal(retryResult.latestTranscriptVersionNo, 1)
+        assert.equal(retryResult.commitRevision, 1)
+
+        // Assert server did NOT run a second PUT /drafts, and received identical Idempotency-Key & JSON body
+        const stats = mockServer.getStats()
+        assert.equal(stats.draftUpsertCount, 1)
+        assert.equal(stats.commitRequests.length, 2)
+        assert.equal(stats.commitRequests[0].headers['idempotency-key'], stats.commitRequests[1].headers['idempotency-key'])
+        assert.deepEqual(
+          JSON.parse(stats.commitRequests[0].rawBody.toString('utf8')),
+          JSON.parse(stats.commitRequests[1].rawBody.toString('utf8')),
+        )
+
+        // Human-readable non-JSON targets list output
+        const { stdout: textTargetsOut } = await execFileAsync(
+          process.execPath,
+          [recordScript, 'targets', 'list', '--target-type', 'schedule_milestone'],
+          { encoding: 'utf8', env: process.env },
+        )
+        assert.match(textTargetsOut, /课程日程/)
+        assert.match(textTargetsOut, /target=/)
+      }
+      finally {
+        mockServer.stop()
+      }
+    })
+  })
+
+  test('Scenario 3b: path-normalizer.mjs 100% parity with xai cross-platform rules & local deduplication', () => {
+    // 1. Trim & NFC normalization
+    assert.equal(normalizeProcessRecordPath('  cafe\u0301/note.md  '), 'caf\u00e9/note.md')
+
+    // 2. Backslashes & Windows drive letter lowercasing ONLY (non-drive segment case preserved!)
+    assert.equal(normalizeProcessRecordPath('C:\\Users\\Alice\\Docs\\README.md'), 'c:/Users/Alice/Docs/README.md')
+    assert.equal(normalizeProcessRecordPath('D:/Projects/App/readme.md'), 'd:/Projects/App/readme.md')
+    assert.notEqual(
+      normalizeProcessRecordPath('docs/README.md'),
+      normalizeProcessRecordPath('docs/readme.md'),
+    )
+
+    // 3. Slash collapsing & relative/POSIX segments
+    assert.equal(normalizeProcessRecordPath('./a/./b/../c//d.txt'), 'a/c/d.txt')
+    assert.equal(normalizeProcessRecordPath('../shared//sub/./img.png'), '../shared/sub/img.png')
+    assert.equal(normalizeProcessRecordPath('/var//log/../tmp/out.log'), '/var/tmp/out.log')
+    assert.equal(normalizeProcessRecordPath('/../../etc/hosts'), '/etc/hosts')
+
+    // 4. UNC paths
+    assert.equal(normalizeProcessRecordPath('\\\\Files\\Share\\\\sub\\..\\a.png'), '//Files/Share/a.png')
+    assert.throws(() => normalizeProcessRecordPath('//Files/Share'), { code: 'invalid_input' })
+    assert.throws(() => normalizeProcessRecordPath('//Files/Share/../secret.txt'), { code: 'invalid_input' })
+
+    // 5. Reject control chars, empty, > 2048, filename > 512, bare drive, pure directory paths
+    assert.throws(() => normalizeProcessRecordPath(''), { code: 'invalid_input' })
+    assert.throws(() => normalizeProcessRecordPath('   '), { code: 'invalid_input' })
+    assert.throws(() => normalizeProcessRecordPath('a\x00b.txt'), { code: 'invalid_input' })
+    assert.throws(() => normalizeProcessRecordPath('a\nb.txt'), { code: 'invalid_input' })
+    assert.throws(() => normalizeProcessRecordPath('a\x7fb.txt'), { code: 'invalid_input' })
+    assert.throws(() => normalizeProcessRecordPath('C:'), { code: 'invalid_input' })
+    assert.throws(() => normalizeProcessRecordPath('/'), { code: 'invalid_input' })
+    assert.throws(() => normalizeProcessRecordPath('docs/'), { code: 'invalid_input' })
+    assert.throws(() => normalizeProcessRecordPath('docs/.'), { code: 'invalid_input' })
+    assert.throws(() => normalizeProcessRecordPath('docs/..'), { code: 'invalid_input' })
+    assert.throws(() => normalizeProcessRecordPath('..'), { code: 'invalid_input' })
+    assert.throws(() => normalizeProcessRecordPath(`a/${'x'.repeat(2050)}.txt`), { code: 'invalid_input' })
+    assert.throws(() => normalizeProcessRecordPath(`a/${'x'.repeat(513)}`), { code: 'invalid_input' })
+
+    // 6. extractProcessRecordFileName
+    assert.equal(extractProcessRecordFileName('c:/Users/Alice/README.md'), 'README.md')
+    assert.equal(extractProcessRecordFileName('note.md'), 'note.md')
+    assert.throws(() => extractProcessRecordFileName('docs/'), { code: 'invalid_input' })
+
+    // 7. deduplicateProcessRecordAttachments
+    const shaA = 'a'.repeat(64)
+    const shaB = 'b'.repeat(64)
+
+    // Same normalizedPath + same SHA-256 -> deduplicated to 1
+    const sameRes = deduplicateProcessRecordAttachments([
+      { sourcePath: './docs/a.png', contentSha256: shaA },
+      { sourcePath: 'docs\\sub\\..\\a.png', contentSha256: shaA },
+    ])
+    assert.equal(sameRes.entries.length, 1)
+    assert.equal(sameRes.uniqueFiles.length, 1)
+
+    // Same normalizedPath + different SHA-256 -> PROCESS_RECORD_CONFLICTING_PATH_IN_REQUEST
+    assert.throws(
+      () => deduplicateProcessRecordAttachments([
+        { sourcePath: './docs/a.png', contentSha256: shaA },
+        { sourcePath: 'docs/sub/../a.png', contentSha256: shaB },
+      ]),
+      { code: 'PROCESS_RECORD_CONFLICTING_PATH_IN_REQUEST' },
+    )
+
+    // Different normalizedPath + same SHA-256 -> 2 entries, 1 unique physical upload
+    const sharedRes = deduplicateProcessRecordAttachments([
+      { sourcePath: 'docs/README.md', contentSha256: shaA },
+      { sourcePath: 'docs/readme.md', contentSha256: shaA },
+      { sourcePath: 'docs/other.txt', contentSha256: shaB },
+    ])
+    assert.equal(sharedRes.entries.length, 3)
+    assert.equal(sharedRes.uniqueFiles.length, 2)
+    assert.deepEqual(sharedRes.uniqueSha256s, [shaA, shaB])
   })
 })

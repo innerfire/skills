@@ -848,7 +848,7 @@ export function buildBearerHeaders(accessToken, customHeaders = {}, body = undef
   return headers
 }
 
-async function performFetch(url, { method, accessToken, customHeaders, body, fetchImpl }) {
+async function performFetch(url, { method, accessToken, customHeaders, body, fetchImpl, signal }) {
   let response
   try {
     response = await fetchImpl(url, {
@@ -856,9 +856,13 @@ async function performFetch(url, { method, accessToken, customHeaders, body, fet
       headers: buildBearerHeaders(accessToken, customHeaders, body),
       credentials: 'omit',
       body,
+      ...(signal ? { signal } : {}),
     })
   }
-  catch {
+  catch (error) {
+    if (error?.name === 'TimeoutError' || error?.name === 'AbortError') {
+      throw fail('过程记录服务端请求超时', 'timeout')
+    }
     throw fail('无法连接过程记录服务端接口', 'unreachable')
   }
 
@@ -896,6 +900,7 @@ export async function executeRequest(options = {}) {
 
   const fetchImpl = options.fetchFn || globalThis.fetch
   const autoLogin = options.autoLogin !== false
+  const signal = options.signal
   let session = await getSession(cfg.projectKey, options.baseDir)
 
   if (!session || isSessionExpired(session)) {
@@ -914,6 +919,7 @@ export async function executeRequest(options = {}) {
     customHeaders: options.headers,
     body: options.body,
     fetchImpl,
+    signal,
   })
 
   if (attempt.response.status === 401) {
@@ -928,6 +934,7 @@ export async function executeRequest(options = {}) {
       customHeaders: options.headers,
       body: options.body,
       fetchImpl,
+      signal,
     })
     if (attempt.response.status === 401) {
       await clearSession(cfg.projectKey, options.baseDir)
@@ -938,7 +945,10 @@ export async function executeRequest(options = {}) {
   const { response, json } = attempt
   if (!response.ok || !json || json.code !== 'OK') {
     const errorCode = classifyApiError(response.status, json)
-    throw fail(json?.message || `请求失败 (${response.status})`, errorCode)
+    throw fail(json?.message || `请求失败 (${response.status})`, errorCode, {
+      status: response.status,
+      serverCode: json?.code || '',
+    })
   }
 
   return {
