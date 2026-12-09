@@ -30,7 +30,7 @@ description: 学生过程记录独立鉴权与全生命周期同步工具（JSO-
 node "<skill-dir>/scripts/record.mjs" <command> --json
 ```
 
-在沙盒或 Agent 环境中调用时，需放行 `~/.config/innerfire-auth-cli`（或 `$INNERFIRE_AUTH_CONFIG_DIR`）读写权限、本地 `127.0.0.1` 回环监听、待上传本地 `.md`/附件只读权限与目标 Casdoor / Payload CMS 网络访问。
+在沙盒或 Agent 环境中调用时，需放行 `~/.config/innerfire-auth-cli`（或 `$INNERFIRE_AUTH_CONFIG_DIR`）读写权限、本地 `127.0.0.1` 回环监听、待上传本地 `.md`/附件与 `~/.workbuddy/projects`（及可选只读查询 `~/.workbuddy/workbuddy.db`）的只读权限、系统临时目录（macOS/Linux `/tmp`，Windows `%TEMP%`）临时导出 `.md` 写入权限，以及目标 Casdoor / Payload CMS 网络访问。
 
 ---
 
@@ -88,6 +88,117 @@ node "<skill-dir>/scripts/record.mjs" targets list --only-open --target-type all
 
 ---
 
+## 获取 WorkBuddy 本地源会话数据
+
+> **WorkBuddy 会话读取说明**：
+> - WorkBuddy 数据根目录为 `~/.workbuddy`（Windows 为 `%USERPROFILE%\.workbuddy`）。
+> - 当用户在 WorkBuddy 中要求上传“当前会话”或“本地会话”且未指定已有 `.md` 路径时，按本节方法从 `~/.workbuddy/projects/` 只读采集源会话数据并导出为 `.md`。
+
+### 1. 源会话文件位置与只读约束
+
+- **完整对话明细（主数据源，明文 JSONL）**：`~/.workbuddy/projects/<encoded-cwd>/<sessionId>.jsonl`
+  - 文件名去掉 `.jsonl` 即 `<sessionId>`（亦存于行内 `sessionId` 字段）。
+  - `<encoded-cwd>` 通常由工作区路径去掉开头 `/` 并将 `/`（或 `\`）替换为 `-` 得到；为兼容空格与跨平台路径，应直接扫描 `~/.workbuddy/projects/*/*.jsonl` 并比对行内 `cwd` 字段。
+- **元数据索引（可选只读辅助）**：`~/.workbuddy/workbuddy.db` 中的 `sessions` 表（字段：`id`、`title`、`custom_title`、`cwd`、`created_at`、`updated_at`、`deleted_at`）。
+- **严格只读**：WorkBuddy 沙盒默认对 `~/.workbuddy/projects/*/*.jsonl` 与 `~/.workbuddy/workbuddy.db*` 开放 `read: allow, write: ask`。**严禁修改、覆盖或删除 `~/.workbuddy/` 下任何文件**；若查询 `workbuddy.db`，必须使用只读模式（`?mode=ro` 或 `sqlite3 -readonly`）。
+
+### 2. 定位当前会话规则
+
+1. 若用户已指定 `sessionId`，直接在 `~/.workbuddy/projects/*/<sessionId>.jsonl` 中定位；
+2. 否则优先在 `~/.workbuddy/projects/*/*.jsonl` 中筛选行内 `cwd` 与当前工作目录（`process.cwd()` 及其 `realpath`）一致的非空 `.jsonl`，按修改时间（`mtimeMs`）降序取最新一条作为当前会话；
+3. 若当前工作区无精确匹配，按修改时间列出最近会话（`sessionId`、`title`、`cwd`、`updatedAt`），向用户确认后再继续；
+4. 若存在多个候选会话且用户指定上传某历史会话，先展示候选列表确认 `sessionId`。
+
+### 3. 将 `.jsonl` 只读导出为完整 `.md`（供 `--transcript` 使用）
+
+- `scripts/record.mjs` 仅接受 `.md` / `.markdown`（UTF-8、`<= 10 MiB`、完整会话非局部 delta），且严禁改写学生自己维护的本地 `.md`。
+- 将 WorkBuddy 源 `.jsonl` 导出至独立临时文件（macOS/Linux 写入 `/tmp/workbuddy-session-<sessionId>.md`，Windows 写入 `%TEMP%\workbuddy-session-<sessionId>.md`，沙盒默认可写且不污染工作区）：
+  - `type === "message"` 且 `role === "user"`：从 `content` 提取文本块（`input_text` / `text`）；若含 WorkBuddy 注入的 `<system-reminder ...>...</system-reminder>` 与 `<user_query>...</user_query>`，优先提取 `<user_query>` 内真实用户输入（或剥离 `<system-reminder>` 块），保留完整学生提问；
+  - `type === "message"` 且 `role === "assistant"`：从 `content` 提取文本块（`output_text` / `text`）；
+  - `type === "function_call"` / `type === "function_call_result"`：记录工具名、入参与输出摘要（单条工具输出超过 2000 字符时截断，防止整体超出 `10 MiB`）；
+  - `type === "reasoning"`：如有非空思考文本可简要记录；
+  - 脱敏红线：绝不写入任何 `session.json`、Bearer Token、`code_verifier` 等凭据。
+
+可直接执行以下零依赖 Node.js（>= 20）只读导出命令（支持可选环境变量 `WB_SESSION_ID=<sessionId>` 指定会话）：
+
+```bash
+node -e '
+const fs = require("node:fs");
+const os = require("node:os");
+const path = require("node:path");
+const projectsDir = path.join(os.homedir(), ".workbuddy", "projects");
+if (!fs.existsSync(projectsDir)) { console.log(JSON.stringify({ ok: false, error: "workbuddy_projects_not_found" })); process.exit(1); }
+const targetId = (process.env.WB_SESSION_ID || "").trim();
+const cwdNorm = (p) => { try { return fs.realpathSync(p); } catch { return path.resolve(p); } };
+const curCwds = new Set([path.resolve(process.cwd()), cwdNorm(process.cwd())]);
+const entries = [];
+for (const dir of fs.readdirSync(projectsDir, { withFileTypes: true })) {
+  if (!dir.isDirectory()) continue;
+  const sub = path.join(projectsDir, dir.name);
+  for (const f of fs.readdirSync(sub, { withFileTypes: true })) {
+    if (!f.isFile() || !f.name.endsWith(".jsonl")) continue;
+    const fp = path.join(sub, f.name);
+    const st = fs.statSync(fp);
+    if (st.size === 0) continue;
+    const sid = f.name.slice(0, -6);
+    let sessCwd = "", title = "";
+    const lines = fs.readFileSync(fp, "utf8").split(/\r?\n/).filter(Boolean);
+    for (const line of lines) {
+      try {
+        const obj = JSON.parse(line);
+        if (!sessCwd && obj.cwd) sessCwd = obj.cwd;
+        if (obj.type === "ai-title" && obj.aiTitle) title = obj.aiTitle;
+      } catch {}
+    }
+    entries.push({ sid, fp, mtimeMs: st.mtimeMs, updatedAt: st.mtime.toISOString(), cwd: sessCwd, title, lines });
+  }
+}
+entries.sort((a, b) => b.mtimeMs - a.mtimeMs);
+let picked = targetId ? entries.find((e) => e.sid === targetId) : entries.find((e) => e.cwd && (curCwds.has(path.resolve(e.cwd)) || curCwds.has(cwdNorm(e.cwd))));
+if (!picked) {
+  console.log(JSON.stringify({ ok: false, error: targetId ? "session_not_found" : "no_exact_cwd_match", candidates: entries.slice(0, 10).map(({ sid, title, cwd, updatedAt }) => ({ sessionId: sid, title, cwd, updatedAt })) }, null, 2));
+  process.exit(1);
+}
+const extractUserText = (raw) => {
+  const m = raw.match(/<user_query>([\s\S]*?)<\/user_query>/);
+  if (m) return m[1].trim();
+  return raw.replace(/<system-reminder[\s\S]*?<\/system-reminder>/g, "").trim();
+};
+const clip = (s, n = 2000) => (s.length > n ? s.slice(0, n) + "\n...(truncated)" : s);
+const md = [`# WorkBuddy Session: ${picked.title || picked.sid}`, "", `- Session ID: \`${picked.sid}\``, `- Workspace: \`${picked.cwd || "unknown"}\``, `- Updated At: ${picked.updatedAt}`, ""];
+let msgCount = 0;
+for (const line of picked.lines) {
+  let obj; try { obj = JSON.parse(line); } catch { continue; }
+  const ts = obj.timestamp ? ` (${obj.timestamp})` : "";
+  if (obj.type === "message" && (obj.role === "user" || obj.role === "assistant")) {
+    const texts = [];
+    for (const b of (Array.isArray(obj.content) ? obj.content : [])) {
+      if (b && typeof b.text === "string" && b.text.trim()) texts.push(obj.role === "user" ? extractUserText(b.text) : b.text.trim());
+    }
+    const body = texts.filter(Boolean).join("\n\n");
+    if (body) { msgCount++; md.push(`## ${obj.role === "user" ? "User" : "Assistant"}${ts}`, "", body, ""); }
+  } else if (obj.type === "reasoning") {
+    const r = Array.isArray(obj.content) ? obj.content.map((b) => (b && b.text) || "").join("\n").trim() : (typeof obj.content === "string" ? obj.content.trim() : "");
+    if (r) md.push(`### Reasoning${ts}`, "", clip(r, 1500), "");
+  } else if (obj.type === "function_call") {
+    md.push(`### Tool Call: \`${obj.name || "unknown"}\`${ts}`, "", "```json", clip(typeof obj.arguments === "string" ? obj.arguments : JSON.stringify(obj.arguments ?? {}), 1500), "```", "");
+  } else if (obj.type === "function_call_result") {
+    const out = typeof obj.output === "string" ? obj.output : JSON.stringify(obj.output ?? "");
+    md.push(`### Tool Result: \`${obj.name || "unknown"}\` (${obj.status || "ok"})${ts}`, "", "```text", clip(out, 2000), "```", "");
+  }
+}
+const outDir = process.platform === "win32" ? os.tmpdir() : "/tmp";
+const outPath = path.join(outDir, `workbuddy-session-${picked.sid}.md`);
+const text = md.join("\n").trimEnd() + "\n";
+fs.writeFileSync(outPath, text, "utf8");
+console.log(JSON.stringify({ ok: true, sessionId: picked.sid, title: picked.title, cwd: picked.cwd, sourceJsonl: picked.fp, transcriptPath: outPath, messageCount: msgCount, bytes: Buffer.byteLength(text, "utf8") }));
+'
+```
+
+- **附件说明**：仅将工作区真实存在且需随过程留档的文件通过 `--attachment "<real/path>"` 传入；不要把 `~/.workbuddy/projects/*/*.jsonl` 当作工作区附件，也不得伪造 `sourcePath`。
+
+---
+
 ## 原样上传、续传覆盖与预览确认提交（`upload`）
 
 ### 同一 `sessionId` 多里程碑兼容与留档隔离
@@ -97,6 +208,8 @@ node "<skill-dir>/scripts/record.mjs" targets list --only-open --target-type all
   - **切换其他里程碑 + 同一 `sessionId`**：CLI 在目标里程碑下按新的 `(userId, milestoneId, sessionId)` 独立留档，**与原里程碑的 `.md`、草稿及资源映射互不干扰**。
 
 ### 第一步：上传/覆盖草稿并查看 Diff 预览（不加 `--yes`，绝不提交正式版）
+
+> 在 WorkBuddy 环境中，`<localAgentSessionId>` 与 `<path/to/session.md>` 直接取自上文「获取 WorkBuddy 本地源会话数据」输出的 `sessionId` 与 `transcriptPath`（如 `/tmp/workbuddy-session-<sessionId>.md`）。
 
 ```bash
 node "<skill-dir>/scripts/record.mjs" upload \
